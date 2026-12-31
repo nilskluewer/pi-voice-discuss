@@ -57,6 +57,7 @@ export async function startDiscussion({ profile, reply, send, ended, connect = c
 	let startedAt = 0;
 	let usd = 0;
 	let finished = false;
+	let phase: "live" | "draining" | "review" = "live";
 	let limit: NodeJS.Timeout | undefined;
 	const turns: TranscriptTurn[] = [];
 
@@ -110,6 +111,21 @@ export async function startDiscussion({ profile, reply, send, ended, connect = c
 		ended({ seconds: startedAt ? Math.round((Date.now() - startedAt) / 1000) : 0, usd, sent, error });
 	};
 
+	const review = async () => {
+		if (!live || finished || phase !== "live") return;
+		phase = "draining";
+		const complete = await live.finishInput();
+		if (finished) return; // Cancel, timeout or disconnect always wins.
+		live.close();
+		live = undefined;
+		if (!turns.some(turn => turn.role === "user")) {
+			finish("No transcribed user speech. Nothing sent to Pi.");
+			return;
+		}
+		phase = "review";
+		emit({ type: "review", complete });
+	};
+
 	server.on("upgrade", (request, socket, head) => {
 		if (finished || browser || request.headers.origin !== origin || !authorized(request.url)) {
 			socket.destroy();
@@ -120,18 +136,21 @@ export async function startDiscussion({ profile, reply, send, ended, connect = c
 			startedAt = Date.now();
 			limit = setTimeout(() => finish("The 10-minute limit was reached. Nothing sent to Pi."), maxDurationMs);
 			client.on("message", (data, isBinary) => {
-				if (isBinary) live?.sendAudio(data as Buffer);
-				else if (data.toString() === "end") finish(undefined, true);
+				if (isBinary) {
+					if (phase === "live") live?.sendAudio(data as Buffer);
+				} else if (data.toString() === "end") void review().catch(() => finish("Could not finalize the transcript."));
+				else if (data.toString() === "confirm" && phase === "review") finish(undefined, true);
 				else if (data.toString() === "cancel") finish();
 			});
 			client.on("error", () => {});
 			client.on("close", () => finish());
 			connect(profile, reply, {
 				ready: () => emit({ type: "ready" }),
-				audio: pcm => { if (client.readyState === WebSocket.OPEN) client.send(pcm); },
+				audio: pcm => { if (phase === "live" && client.readyState === WebSocket.OPEN) client.send(pcm); },
 				turnComplete: () => emit({ type: "turnComplete" }),
 				interrupted: () => emit({ type: "interrupted" }),
 				transcript: (role, text) => {
+					if (finished || phase === "review") return;
 					recordTranscript(role, text);
 					emit({ type: "transcript", role, text });
 				},

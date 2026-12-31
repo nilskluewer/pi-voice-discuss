@@ -738,3 +738,17 @@ test("TTS error on a streamed chunk warns once and aborts remaining work without
   assert.equal(warnings.length, 1);
   assert.match(warnings[0].message, /Rate-Limit/);
 });
+
+test("read-aloud filters split JSON and private keys before Markdown cleanup and speech chunking", () => {
+  const input = [
+    'Normal text. {"pass', 'word": "first secret. ', 'last secret."} ',
+    '-----BEGIN PRIVATE ', 'KEY-----\nprivate material\n-----END PRIVATE KEY-----\n',
+    'After the key.',
+  ];
+  const chunker = new StreamChunker({ minFirstChunk: 5, minNextChunk: 5, maxChunk: 32 });
+  const result = [...input.flatMap(text => chunker.push(text)), ...chunker.flush()].join(" ");
+  assert.match(result, /Normal text/);
+  assert.match(result, /After the key/);
+  assert.doesNotMatch(result, /secret|private material|PRIVATE KEY/);
+  assert.doesNotMatch(speechText(input.join("")), /secret|private material|PRIVATE KEY/);
+});

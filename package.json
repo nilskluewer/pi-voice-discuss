@@ -34,11 +34,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/nilskluewer/pi-read-aloud.git"
+    "url": "git+https://github.com/nilskluewer/pi-voice-discuss.git"
   },
-  "homepage": "https://github.com/nilskluewer/pi-read-aloud#readme",
+  "homepage": "https://github.com/nilskluewer/pi-voice-discuss#readme",
   "bugs": {
-    "url": "https://github.com/nilskluewer/pi-read-aloud/issues"
+    "url": "https://github.com/nilskluewer/pi-voice-discuss/issues"
   },
   "files": [
     "extensions/vorlesen",

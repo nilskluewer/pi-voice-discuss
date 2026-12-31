@@ -1,4 +1,6 @@
 import WebSocket from "ws";
+import { redactSecrets } from "./redact.ts";
+export { redactSecrets };
 import { liveModel, liveVoice, type LiveProfile } from "./settings.ts";
 import { accessToken, cloudHosts, readApiKey } from "./speech.ts";
 
@@ -49,22 +51,6 @@ export interface BranchEntryLike {
 	};
 }
 
-const RE_PEM = /-----BEGIN [^-]+PRIVATE KEY-----[\s\S]*?(?:-----END [^-]+PRIVATE KEY-----|$)/g;
-const RE_KNOWN_TOKENS = /\b(?:glpat-[\w.-]{10,}|gh[pousr]_[\w]{10,}|AIza[\w-]{20,}|sk-[\w-]{16,}|ya29\.[\w.-]{20,}|xox[baprs]-[\w-]{10,}|eyJ[\w-]{16,}\.eyJ[\w-]{16,}\.[\w-]{10,})/g;
-const RE_CRED_KV = /\b(?:bearer\s+|(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|password|passwd|secret|client_secret)\s*[:=]\s*)["']?[^\s"',;]{4,}/gi;
-const RE_DATA_URI_B64 = /data:[^;\s]+;base64,[A-Za-z0-9+/=]{40,}/g;
-const RE_B64_BLOB = /(?<![A-Za-z0-9+/=/-])[A-Za-z0-9+_=]{140,}(?![A-Za-z0-9+/=])/g;
-
-export function redactSecrets(text: string): string {
-	if (!text) return "";
-	return text
-		.replace(RE_PEM, "[REDACTED_PRIVATE_KEY]")
-		.replace(RE_KNOWN_TOKENS, "[REDACTED_TOKEN]")
-		.replace(RE_CRED_KV, "[REDACTED_CREDENTIAL]")
-		.replace(RE_DATA_URI_B64, "[DATA_URI_OMITTED]")
-		.replace(RE_B64_BLOB, "[BASE64_OMITTED]");
-}
-
 export function middleTruncate(text: string, limit: number): string {
 	if (text.length <= limit) return text;
 	if (limit <= 48) return text.slice(0, Math.max(0, limit - 1)) + "…";
@@ -84,59 +70,15 @@ function extractText(content: string | ContentPart[] | undefined): string {
 	).trim();
 }
 
-function shortPath(path: string): string {
-	const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
-	return parts.slice(-2).join("/") || path;
-}
-
-function compactArg(value: unknown, limit: number): string {
-	const clean = redactSecrets(String(value ?? "")).replace(/\s+/g, " ").trim();
-	if (!clean) return "";
-	return clean.length <= limit ? clean : clean.slice(0, Math.max(0, limit - 1)) + "…";
-}
-
-function formatToolHint(part: ContentPart, failed: boolean): string {
-	const name = (part.name || "tool").trim();
-	const low = name.toLowerCase();
-	const args = part.arguments && typeof part.arguments === "object" ? part.arguments : {};
-	let label = name;
-
-	if (low === "read" || low === "edit" || low === "write" || low === "multi_edit" || low === "apply_patch") {
-		const rawPath = args.path ?? args.file_path;
-		if (typeof rawPath === "string" && rawPath.trim()) {
-			label = `${name} ${shortPath(compactArg(rawPath, 90))}`;
-		}
-	} else if (low === "bash") {
-		const cmd = compactArg(args.command ?? "", 60);
-		if (cmd) label = `bash "${cmd}"`;
-	} else if (low === "codemode") {
-		const codeRaw = String(args.code ?? "");
-		const counts = new Map<string, number>();
-		for (const match of codeRaw.matchAll(/\btools\.([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)?)\s*\(/g)) {
-			const tool = match[1]!;
-			counts.set(tool, (counts.get(tool) ?? 0) + 1);
-		}
-		if (counts.size > 0) {
-			const items = [...counts.entries()].map(([tool, n]) => (n > 1 ? `${tool} ×${n}` : tool));
-			const shown = items.slice(0, 4).join(", ") + (items.length > 4 ? `, +${items.length - 4}` : "");
-			label = `codemode (${shown})`;
-		}
-	} else {
-		const first = Object.values(args).find(value => typeof value === "string" && value.trim());
-		const hint = first ? compactArg(first, 48) : "";
-		if (hint) label = `${name} "${hint}"`;
-	}
-
-	return failed ? `${label} · failed` : label;
-}
-
 function extractToolHints(content: string | ContentPart[] | undefined, failedIds: ReadonlySet<string>): string[] {
 	if (!Array.isArray(content)) return [];
 	const hints: string[] = [];
 	for (const part of content) {
 		if (part?.type !== "toolCall") continue;
 		const id = typeof part.id === "string" ? part.id : (typeof part.toolCallId === "string" ? part.toolCallId : undefined);
-		const hint = formatToolHint(part, Boolean(id && failedIds.has(id)));
+		// Tool arguments may contain arbitrary data, including credentials.
+		const name = (part.name || "tool").trim();
+		const hint = id && failedIds.has(id) ? name + " · failed" : name;
 		if (!hints.includes(hint)) hints.push(hint);
 	}
 	return hints.slice(0, 6);
@@ -285,6 +227,8 @@ export interface LiveHandlers {
 
 export interface LiveConnection {
 	sendAudio(pcm: Buffer): void;
+	/** Stop microphone input. False means no final transcription was acknowledged. */
+	finishInput(): Promise<boolean>;
 	close(): void;
 }
 
@@ -294,7 +238,7 @@ interface ServerMessage {
 	serverContent?: {
 		modelTurn?: { parts?: Array<{ inlineData?: { data?: string } }> };
 		turnComplete?: boolean;
-		inputTranscription?: { text?: string };
+		inputTranscription?: { text?: string; finished?: boolean };
 		outputTranscription?: { text?: string };
 		interrupted?: boolean;
 	};
@@ -308,7 +252,7 @@ export function liveEndpoint(profile: LiveProfile) {
 }
 
 export async function connectLive(profile: LiveProfile, material: DiscussionMaterial, handlers: LiveHandlers,
-	{ getToken = accessToken, getKey = readApiKey, endpoint = liveEndpoint(profile) } = {}): Promise<LiveConnection> {
+	{ getToken = accessToken, getKey = readApiKey, endpoint = liveEndpoint(profile), transcriptTimeoutMs = 2500 } = {}): Promise<LiveConnection> {
 	const cloud = "project" in profile;
 	const credential = cloud ? await getToken(profile.auth) : await getKey(profile.auth);
 	// Authenticate only the upstream socket. Never put the key in a URL or the local page.
@@ -319,12 +263,15 @@ export async function connectLive(profile: LiveProfile, material: DiscussionMate
 	const socket = new WebSocket(endpoint, { headers, handshakeTimeout: 15_000 });
 	let ready = false;
 	let closed = false;
+	let draining: Promise<boolean> | undefined;
+	let resolveDrain: ((final: boolean) => void) | undefined;
 	const post = (message: object) => {
 		if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
 	};
 	const end = (error?: string) => {
 		if (closed) return;
 		closed = true;
+		resolveDrain?.(false);
 		handlers.closed(error && scrub(error));
 	};
 
@@ -359,6 +306,9 @@ export async function connectLive(profile: LiveProfile, material: DiscussionMate
 		if (content?.turnComplete) handlers.turnComplete();
 		if (content?.inputTranscription?.text) handlers.transcript("user", content.inputTranscription.text);
 		if (content?.outputTranscription?.text) handlers.transcript("model", content.outputTranscription.text);
+		// Input transcripts can arrive after turnComplete. Only the input flag
+		// acknowledges transcription, and some providers omit it altogether.
+		if (content?.inputTranscription?.finished) resolveDrain?.(true);
 		if (message.usageMetadata) handlers.cost(usageCost(message.usageMetadata));
 	});
 	socket.on("error", error => end(`Gemini Live: ${error.message}`));
@@ -366,9 +316,24 @@ export async function connectLive(profile: LiveProfile, material: DiscussionMate
 
 	return {
 		sendAudio: pcm => {
-			if (ready) post({ realtimeInput: { audio: { data: pcm.toString("base64"), mimeType: "audio/pcm;rate=16000" } } });
+			if (ready && !closed && !draining) post({ realtimeInput: { audio: { data: pcm.toString("base64"), mimeType: "audio/pcm;rate=16000" } } });
+		},
+		finishInput: () => {
+			if (draining) return draining;
+			if (closed || !ready) return Promise.resolve(false);
+			draining = new Promise<boolean>(resolve => {
+				const timer = setTimeout(() => resolveDrain?.(false), transcriptTimeoutMs);
+				resolveDrain = final => {
+					clearTimeout(timer);
+					resolveDrain = undefined;
+					resolve(final);
+				};
+				post({ realtimeInput: { audioStreamEnd: true } });
+			});
+			return draining;
 		},
 		close: () => {
+			resolveDrain?.(false);
 			closed = true;
 			socket.close(1000);
 		},

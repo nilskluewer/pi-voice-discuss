@@ -209,6 +209,16 @@ final class AudioSession {
         muteLock.withLock { $0 = muted }
     }
 
+    // Runs on the input tap queue only. macOS PCM Int16 is little endian.
+    private func sendMicSamples() {
+        guard outIndex > 0 else { return }
+        let data = outSamples.withUnsafeBufferPointer {
+            Data(bytes: $0.baseAddress!, count: outIndex * MemoryLayout<Int16>.size)
+        }
+        writer.send(.micPcm, payload: data)
+        outIndex = 0
+    }
+
     private func buildAndStart(voiceProcessing: Bool) throws {
         stop()
         outIndex = 0
@@ -255,15 +265,11 @@ final class AudioSession {
                 self.sum = 0
                 self.sampleCount = 0
                 if self.outIndex == self.outSamples.count {
-                    var data = Data(capacity: self.outSamples.count * 2)
-                    for s in self.outSamples {
-                        var le = s.littleEndian
-                        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-                    }
-                    self.writer.send(.micPcm, payload: data)
-                    self.outIndex = 0
+                    self.sendMicSamples()
                 }
             }
+            // Do not leave the last syllable in a partial 100 ms buffer at Stop.
+            self.sendMicSamples()
         }
 
         eng.prepare()
