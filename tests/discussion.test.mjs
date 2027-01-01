@@ -17,7 +17,7 @@ const spoken = { serverContent: { modelTurn: { parts: [{ inlineData: { data: Buf
 const heard = (text) => ({ serverContent: { inputTranscription: { text } } });
 const said = (text) => ({ serverContent: { outputTranscription: { text } } });
 
-async function liveHarness(t, selected = profile, transcriptTimeoutMs) {
+async function liveHarness(t, selected = profile, transcriptTimeoutMs, setupTimeoutMs) {
   const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
   await once(server, "listening");
   t.after(() => { for (const client of server.clients) client.terminate(); server.close(); });
@@ -29,7 +29,7 @@ async function liveHarness(t, selected = profile, transcriptTimeoutMs) {
   const live = await connectLive(selected, "The reply with fake-key", handlers, {
     getToken: async () => { assert.equal(selected, profile); return "fake-token"; },
     getKey: async (auth) => { assert.equal(auth, selected.auth); return "fake-key"; },
-    endpoint: `ws://127.0.0.1:${server.address().port}`, transcriptTimeoutMs,
+    endpoint: `ws://127.0.0.1:${server.address().port}`, transcriptTimeoutMs, setupTimeoutMs,
   });
   const [socket, request] = await connected;
   socket.on("message", (data) => received.push(JSON.parse(data)));
@@ -141,6 +141,34 @@ test("Developer Live 1 reports setup errors once without exposing the API key", 
   assert.deepEqual(h.events, [["closed", "Gemini Live: Invalid [key removed]"]]);
 });
 
+test("invalid Live frames end only the discussion without echoing the payload", async t => {
+  for (const frame of ["bad fake-key", "null", '{"serverContent":{"modelTurn":{"parts":42}}}']) {
+    const h = await liveHarness(t, apiProfile);
+    const closed = once(h.socket, "close");
+    h.socket.send(frame);
+    await closed;
+    assert.deepEqual(h.events, [["closed", "Gemini Live: Could not process server response."]]);
+  }
+});
+
+test("a server that accepts the socket but never acknowledges setup times out", async t => {
+  const h = await liveHarness(t, apiProfile, undefined, 60);
+  await t.waitFor(() => assert.equal(h.events.length, 1));
+  assert.deepEqual(h.events, [["closed", "Gemini Live: Setup timed out. Please retry."]]);
+  assert.equal(h.received.length, 1);
+});
+
+test("setup is acknowledged only once and cancels the setup timer", async t => {
+  const h = await liveHarness(t, apiProfile, undefined, 300);
+  h.push({ setupComplete: {} });
+  h.push({ setupComplete: {} });
+  await t.waitFor(() => assert.equal(h.received.length, 2));
+  await sleep(320);
+  assert.deepEqual(h.events, [["ready"]]);
+  assert.equal(h.received.length, 2);
+  h.live.close();
+});
+
 test("missing Developer API credentials never fall back to Cloud", async () => {
   await assert.rejects(connectLive(apiProfile, "Hi", {}, {
     getKey: async () => { throw new Error("Missing API key"); },
@@ -229,7 +257,7 @@ test("the live connection forwards audio, turnComplete, transcripts and reports 
   h.push(said("Short summary."));
   h.push({ serverContent: { turnComplete: true } });
   h.push(heard("Keep it verbatim."));
-  await sleep(30);
+  await t.waitFor(() => assert.equal(h.events.length, 5));
   assert.deepEqual(
     h.events.map(([name, ...rest]) => [name, ...rest.map((v) => Buffer.isBuffer(v) ? v.toString() : v)]),
     [
@@ -241,7 +269,7 @@ test("the live connection forwards audio, turnComplete, transcripts and reports 
     ],
   );
   h.socket.close(1008, "model was not found");
-  await sleep(50);
+  await t.waitFor(() => assert(h.events.some(([name]) => name === "closed")));
   assert.deepEqual(h.events.filter(([name]) => name === "closed"), [["closed", "Gemini Live: model was not found"]]);
 });
 

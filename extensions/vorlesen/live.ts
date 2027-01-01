@@ -263,15 +263,16 @@ export function liveEndpoint(profile: LiveProfile) {
 }
 
 export async function connectLive(profile: LiveProfile, material: DiscussionMaterial, handlers: LiveHandlers,
-	{ getToken = accessToken, getKey = readApiKey, endpoint = liveEndpoint(profile), transcriptTimeoutMs = 2500 } = {}): Promise<LiveConnection> {
+	{ getToken = accessToken, getKey = readApiKey, endpoint = liveEndpoint(profile), transcriptTimeoutMs = 2500, setupTimeoutMs = 15_000 } = {}): Promise<LiveConnection> {
 	const cloud = "project" in profile;
 	const credential = cloud ? await getToken(profile.auth) : await getKey(profile.auth);
-	// Authenticate only the upstream socket. Never put the key in a URL or the local page.
+	// Authenticate only the upstream socket. Never put the key in a URL.
 	const headers: Record<string, string> = cloud
 		? { Authorization: `Bearer ${credential}`, "X-Goog-User-Project": profile.project }
 		: { "x-goog-api-key": credential };
 	const scrub = (text: string) => text.replaceAll(credential, "[key removed]");
 	const socket = new WebSocket(endpoint, { headers, handshakeTimeout: 15_000 });
+	let setupTimer: NodeJS.Timeout | undefined;
 	let ready = false;
 	let closed = false;
 	let draining: Promise<boolean> | undefined;
@@ -282,6 +283,7 @@ export async function connectLive(profile: LiveProfile, material: DiscussionMate
 	const end = (error?: string) => {
 		if (closed) return;
 		closed = true;
+		clearTimeout(setupTimer);
 		resolveDrain?.(false);
 		handlers.closed(error && scrub(error));
 	};
@@ -291,16 +293,21 @@ export async function connectLive(profile: LiveProfile, material: DiscussionMate
 		const prompt = message.setup.systemInstruction.parts[0];
 		prompt.text = scrub(prompt.text);
 		post(message);
+		// The WebSocket handshake timeout ends at open, before Gemini acknowledges setup.
+		setupTimer = setTimeout(() => {
+			end("Gemini Live: Setup timed out. Please retry.");
+			socket.terminate();
+		}, setupTimeoutMs);
 	});
-	socket.on("message", data => {
-		if (closed) return;
-		const message = JSON.parse(data.toString()) as ServerMessage;
+	const receive = (message: ServerMessage) => {
+		if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("Invalid message");
 		if (message.error) {
 			end(`Gemini Live: ${message.error.message || message.error.status || "Request failed."}`);
 			socket.close();
 			return;
 		}
-		if (message.setupComplete) {
+		if (message.setupComplete && !ready) {
+			clearTimeout(setupTimer);
 			ready = true;
 			handlers.ready();
 			const text = "Start the discussion.";
@@ -321,6 +328,16 @@ export async function connectLive(profile: LiveProfile, material: DiscussionMate
 		// acknowledges transcription, and some providers omit it altogether.
 		if (content?.inputTranscription?.finished) resolveDrain?.(true);
 		if (message.usageMetadata) handlers.cost(usageCost(message.usageMetadata));
+	};
+	socket.on("message", data => {
+		if (closed) return;
+		try {
+			receive(JSON.parse(data.toString()));
+		} catch {
+			// A parse exception may contain raw provider data. Keep it out of Pi.
+			end("Gemini Live: Could not process server response.");
+			socket.terminate();
+		}
 	});
 	socket.on("error", error => end(`Gemini Live: ${error.message}`));
 	socket.on("close", (code, reason) => end(code === 1000 ? undefined : `Gemini Live: ${reason.toString() || `connection closed (${code})`}`));
@@ -344,6 +361,7 @@ export async function connectLive(profile: LiveProfile, material: DiscussionMate
 			return draining;
 		},
 		close: () => {
+			clearTimeout(setupTimer);
 			resolveDrain?.(false);
 			closed = true;
 			socket.close(1000);
