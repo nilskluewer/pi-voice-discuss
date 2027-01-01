@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-voice-discuss?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-voice-discuss)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 
-Talk through a [Pi](https://pi.dev) reply with Gemini Live. Run `/discuss` to hear a short summary, ask questions and decide what to change. **End & send** puts the conversation transcript into your current Pi session as a user message. **Discard** leaves it out.
+Talk through a [Pi](https://pi.dev) reply with Gemini Live. Run `/discuss` to hear a short summary, ask questions and decide what to change. **Stop & review** stops the microphone. **Send to Pi** adds the reviewed conversation to your current Pi session as one user message. **Discard** leaves it out.
 
 Pi Voice Discuss was previously **Pi Read Aloud**. It still reads replies aloud, now sentence by sentence while Pi is writing.
 
@@ -13,7 +13,7 @@ Pi Voice Discuss was previously **Pi Read Aloud**. It still reads replies aloud,
 pi install npm:@nilskluewer/pi-voice-discuss
 ```
 
-**Upgrading from Pi Read Aloud?** First run `pi remove npm:@nilskluewer/pi-read-aloud` if you installed the old npm package. If you installed from GitHub, update that checkout instead of installing a second copy. Move any standalone `vorlesen` extension out of Pi's extensions directory. Your existing `~/.pi/agent/pi-read-aloud.json` and `vorlesen.key` still work.
+**Upgrading from Pi Read Aloud?** First run `pi remove npm:@nilskluewer/pi-read-aloud` if you installed the old npm package. If you installed from the old GitHub repository, remove that install before switching to [pi-voice-discuss](https://github.com/nilskluewer/pi-voice-discuss). Move any standalone `vorlesen` extension out of Pi's extensions directory. Your existing `~/.pi/agent/pi-read-aloud.json` and `vorlesen.key` still work.
 
 Requires Node.js 22.19+ and Pi with `agent_settled` support. On Windows, discussions use a browser with microphone access on `127.0.0.1`. On macOS, the native Pi overlay compiles a Swift audio helper on first use (requires Apple Command Line Tools). Use `/discuss-browser` to skip the helper.
 
@@ -22,7 +22,8 @@ Requires Node.js 22.19+ and Pi with `agent_settled` support. On Windows, discuss
 1. Run `/discuss-settings` and choose a provider, credentials and voice. To change providers, select **Switch provider** at the top. The **Voice discussion** and **Read aloud** sections have independent model and voice settings. You don't need to turn on read-aloud to discuss a reply.
 2. Run `/discuss` or `/besprechen`, or press **Ctrl+Shift+V**. If the browser opens, press **Start** and allow microphone access.
 3. Talk through the reply. In the macOS overlay, **M** or **Space** mutes the mic, **H** toggles headphone mode when supported, and **↑/↓** scrolls the transcript.
-4. Press **Enter** or **End & send** to send the `user:` and `assistant:` turns to Pi under `[Voice discussion]`. Pi queues the message if it's busy. Use **Esc** or **Discard** to close without sending. No transcript is sent if there's no transcribed user speech.
+4. Press **Enter** or **Stop & review**. The microphone stops and the extension waits up to 2.5 seconds for final input transcription. Some providers omit the completion signal. Check the last words carefully, especially if you see a warning.
+5. Press **Enter** again or **Send to Pi** to send both speakers’ turns under `[Voice discussion]`. Pi queues this as a follow-up if busy. **Esc** or **Discard** cancels, including while waiting for the last words. Without transcribed user speech nothing is sent to Pi.
 
 ## Providers and models
 
@@ -41,7 +42,7 @@ Settings are saved to `~/.pi/agent/pi-voice-discuss.json`. Pi reads the legacy `
 
 ### What gets shared
 
-A discussion sends microphone audio and recent session context to the selected provider. Context includes the latest reply (up to 12,000 characters), recent user and assistant turns, summaries and short tool hints such as file names or command snippets (up to 24,000 characters in total). Raw tool results are excluded. Secret filtering is best effort. Both the overlay and browser use a snapshot of the last completed reply and its history. If Pi is still working, the unfinished turn and any later replies stay out of the discussion. Start a new discussion to include a newer reply. Discussions stop after 10 minutes. A disconnect or timeout never sends the transcript automatically. Discarding does not undo data already sent to Google.
+A discussion sends microphone audio and recent session context to the selected provider. Context includes the latest reply (up to 12,000 characters), recent user and assistant turns, summaries and tool names with failure indicators (up to 24,000 characters in total). Tool arguments and raw results are excluded. Text in messages and summaries can still mention paths, commands or sensitive data. Filtering known credentials is best effort. Only share sessions suitable for the selected provider. Both the overlay and browser use a snapshot of the last completed reply and its history. If Pi is still working, the unfinished turn and any later replies stay out of the discussion. Start a new discussion to include a newer reply. Discussions stop after 10 minutes. A disconnect or timeout never sends the transcript automatically. Discarding does not undo data already sent to Google.
 
 ## Streaming read-aloud
 
@@ -54,7 +55,7 @@ A discussion sends microphone audio and recent session context to the selected p
 
 Both providers support `gemini-3.8-flash-lite-tts` and `gemini-3.8-flash-tts`. Voices: Sulafat, Kore, Charon, Aoede, Puck and Zephyr. Playback uses Windows PowerShell or macOS `afplay`, with best-effort Spotify pause and resume.
 
-Speech starts off in every session. When enabled, it sends cleaned reply chunks to the selected provider as Pi writes, omitting fenced code and link URLs. Developer API TTS requests set `store: false`. Starting another turn stops playback. Changing the active profile turns speech off. Read-aloud stays quiet during a discussion.
+Speech starts off in every session. When enabled, it sends cleaned reply chunks to the selected provider as Pi writes, omitting fenced code and link URLs. Developer API TTS requests set `store: false`. Starting another turn stops playback. Changing the active profile turns speech off. Read-aloud and previews stay quiet during a discussion and transcript review. If the extension detects possible credentials, it can delay read-aloud until the reply finishes so it can filter across chunks.
 
 ## Development
 

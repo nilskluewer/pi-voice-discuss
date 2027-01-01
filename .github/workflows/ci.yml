@@ -11,7 +11,7 @@ jobs:
   checks:
     strategy:
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, macos-15, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +25,9 @@ jobs:
       - run: npm install --global @earendil-works/pi-coding-agent@latest
       - run: npm test
       - run: npm run smoke
+      - name: Compile the macOS microphone helper
+        if: runner.os == 'macOS'
+        run: swiftc -O -framework AVFoundation -framework CoreAudio extensions/vorlesen/audio-macos.swift -o "$RUNNER_TEMP/pi-audio"
       - name: Parse the Windows player script
         if: runner.os == 'Windows'
         shell: powershell

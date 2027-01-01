@@ -18,7 +18,7 @@ const spoken = { serverContent: { modelTurn: { parts: [{ inlineData: { data: Buf
 const heard = (text) => ({ serverContent: { inputTranscription: { text } } });
 const said = (text) => ({ serverContent: { outputTranscription: { text } } });
 
-async function liveHarness(t, selected = profile) {
+async function liveHarness(t, selected = profile, transcriptTimeoutMs) {
   const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
   await once(server, "listening");
   t.after(() => { for (const client of server.clients) client.terminate(); server.close(); });
@@ -30,7 +30,7 @@ async function liveHarness(t, selected = profile) {
   const live = await connectLive(selected, "The reply with fake-key", handlers, {
     getToken: async () => { assert.equal(selected, profile); return "fake-token"; },
     getKey: async (auth) => { assert.equal(auth, selected.auth); return "fake-key"; },
-    endpoint: `ws://127.0.0.1:${server.address().port}`,
+    endpoint: `ws://127.0.0.1:${server.address().port}`, transcriptTimeoutMs,
   });
   const [socket, request] = await connected;
   socket.on("message", (data) => received.push(JSON.parse(data)));
@@ -130,7 +130,7 @@ test("redactSecrets and middleTruncate scrub credentials and keep head plus tail
   const scrubbed = redactSecrets("token=glpat-abcdef1234567890 Bearer secret12345 data:image/png;base64," + "A".repeat(60));
   assert(!scrubbed.includes("glpat-"));
   assert(!scrubbed.includes("secret12345"));
-  assert(scrubbed.includes("[REDACTED_TOKEN]"));
+  assert.equal(redactSecrets("glpat-abcdef1234567890"), "[REDACTED_TOKEN]");
   assert(scrubbed.includes("[REDACTED_CREDENTIAL]"));
   assert(scrubbed.includes("[DATA_URI_OMITTED]"));
 
@@ -166,9 +166,8 @@ test("buildDiscussionContext packs prior turns, compaction summary, tool hints a
   assert(ctx.history.includes("summary: Earlier we set up the local package."));
   assert(ctx.history.includes("user: Add a native overlay with [REDACTED_CREDENTIAL]"));
   assert(!ctx.history.includes("supersecret99"), "credentials must be redacted");
-  assert(ctx.history.includes('write vorlesen/overlay.ts'));
-  assert(ctx.history.includes('bash "npm test" · failed'));
-  assert(ctx.history.includes('codemode (read ×2, bash)'));
+  assert(ctx.history.includes('[tools: write, bash · failed, codemode]'));
+  assert.doesNotMatch(ctx.history, /overlay\.ts|npm test|tools\.read/);
   assert.equal(ctx.turnCount, 5);
   assert(ctx.chars > ctx.latest.length);
   assert(ctx.history.includes("user: Switch the shortcut to Ctrl+Shift+V."));
@@ -243,6 +242,7 @@ function fakeLive() {
     handlers.ready();
     return {
       sendAudio: (pcm) => state.audio.push(pcm.toString()),
+      finishInput: async () => true,
       close: () => { state.closed += 1; },
     };
   } };
@@ -298,9 +298,13 @@ test("the browser player and mic worklets produce real audio output and 16 kHz P
   }
   assert(mic.posted.length >= 1, "mic should emit 1600-sample 16 kHz buffers");
   assert.equal(new Int16Array(mic.posted[0]).length, 1600);
+  mic.port.onmessage({ data: "finish" });
+  assert.equal(new Int16Array(mic.posted[1]).length, Math.floor(40 * 128 / 3) - 1600);
+  assert.equal(mic.posted[2], "finished");
+  assert.equal(mic.process([[new Float32Array(128)]], []), false);
 });
 
-test("the discussion page requires its key and origin, bridges one browser and sends verbatim transcript on end", async () => {
+test("the discussion page requires its key and origin and sends the reviewed transcript only after confirmation", async t => {
   const { state, connect } = fakeLive();
   const sent = [];
   const summaries = [];
@@ -346,13 +350,16 @@ test("the discussion page requires its key and origin, bridges one browser and s
   assert.deepEqual(sent, [], "Transcript is sent only when the discussion ends");
 
   browser.send("end");
+  await t.waitFor(() => assert(events.some(e => e.type === "review")));
+  assert.deepEqual(sent, []);
+  browser.send("confirm");
   await once(browser, "close");
   await sleep(30);
   assert.deepEqual(sent, ["assistant: Should we ship this?\nuser: Yes, ship it now."]);
   assert(events.includes("voice"));
   assert.deepEqual(
     events.filter((event) => event.type).map((event) => event.type),
-    ["ready", "transcript", "transcript", "turnComplete", "transcript", "transcript", "transcript", "cost", "cost", "ended"],
+    ["ready", "transcript", "transcript", "turnComplete", "transcript", "transcript", "transcript", "cost", "cost", "review", "ended"],
   );
   assert.equal(events.find((event) => event.type === "ended").sent, true);
   assert.equal(state.closed, 1);
@@ -416,6 +423,7 @@ test("audio-macos binary framing handles split chunks, multi-frame chunks, ready
 test("native Pi TUI overlay streams audio, renders within width bounds, toggles mute/headphones and sends verbatim transcript on Enter", async () => {
   const audioState = { sent: [], cleared: 0, flushed: 0, muted: [], headphones: [], closed: 0 };
   const liveState = { audio: [], closed: 0 };
+  const drain = Promise.withResolvers();
   let audioHandlers;
   let liveHandlers;
   let capturedOptions;
@@ -458,6 +466,7 @@ test("native Pi TUI overlay streams audio, renders within width bounds, toggles 
       liveHandlers = handlers;
       return {
         sendAudio: (pcm) => liveState.audio.push(pcm.toString()),
+        finishInput: () => drain.promise,
         close: () => { liveState.closed += 1; },
       };
     },
@@ -510,10 +519,19 @@ test("native Pi TUI overlay streams audio, renders within width bounds, toggles 
   assert(renders > 0);
   assert.deepEqual(wrapPlain("hello world", 5), ["hello", "world"]);
 
-  // Enter ends and returns verbatim transcript
+  // Early Enter while draining must not send an incomplete transcript.
+  component.handleInput("\r");
+  component.handleInput("\r");
+  assert.equal(liveState.closed, 0);
+  liveHandlers.transcript("user", " Wait.");
+  drain.resolve(false);
+  await sleep(0);
+  const review = component.render(84).join("\n");
+  assert.match(review, /Last words may be missing/);
+  assert.match(review, /Send to Pi/);
   component.handleInput("\r");
   const result = await pending;
-  assert.equal(result.transcript, "assistant: Keep the overlay simple?\nuser: Yes, send verbatim turns.");
+  assert.equal(result.transcript, "assistant: Keep the overlay simple?\nuser: Yes, send verbatim turns. Wait.");
   assert.equal(result.usd.toFixed(3), "0.015");
   assert.equal(audioState.closed, 1);
   assert.equal(liveState.closed, 1);
@@ -674,4 +692,112 @@ test("/discuss needs a reply", async () => {
   await empty.run("discuss");
   assert.match(empty.state.notices[0], /no reply/);
   assert.equal(empty.state.options, undefined);
+});
+
+test("both Live endpoints finish the audio stream once, then accept late input after turnComplete", async t => {
+  for (const provider of [profile, apiProfile]) {
+    const h = await liveHarness(t, provider);
+    h.push({ setupComplete: {} });
+    await t.waitFor(() => assert(h.events.some(([name]) => name === "ready")));
+    const pending = h.live.finishInput();
+    h.live.finishInput();
+    h.live.sendAudio(Buffer.from("ignored after stop"));
+    await t.waitFor(() => assert(h.received.some(msg => msg.realtimeInput?.audioStreamEnd)));
+    h.push({ serverContent: { turnComplete: true } });
+    h.push({ serverContent: { inputTranscription: { text: "Wait!", finished: true } } });
+    assert.equal(await pending, true);
+    assert.deepEqual(h.events.at(-1), ["transcript", "user", "Wait!"]);
+    assert.equal(h.received.filter(msg => msg.realtimeInput?.audioStreamEnd).length, 1);
+    assert(!h.received.some(msg => msg.realtimeInput?.audio));
+    h.live.close();
+  }
+});
+
+test("Live returns an unacknowledged result when the provider omits the final input flag", async t => {
+  const h = await liveHarness(t, apiProfile, 40);
+  h.push({ setupComplete: {} });
+  await t.waitFor(() => assert(h.events.some(([name]) => name === "ready")));
+  assert.equal(await h.live.finishInput(), false);
+  h.live.close();
+});
+
+test("browser review includes late corrections, ignores premature confirmation and lets discard win", async t => {
+  for (const cancel of [false, true]) {
+    const drain = Promise.withResolvers();
+    const sent = [];
+    const { state, connect } = fakeLive();
+    const discussion = await startDiscussion({
+      profile, reply: "Old", send: value => sent.push(value), ended() {},
+      connect: async (...args) => ({
+        ...await connect(...args),
+        finishInput: () => { state.stopping = true; return drain.promise; },
+      }),
+    });
+    t.after(() => discussion.close());
+    const browser = new WebSocket(discussion.url.replace("http", "ws"), { origin: new URL(discussion.url).origin });
+    const events = [];
+    browser.on("message", raw => events.push(JSON.parse(raw)));
+    const closed = once(browser, "close");
+    await once(browser, "open");
+    state.handlers.transcript("user", "Yes.");
+    browser.send("end");
+    browser.send("confirm");
+    browser.send(Buffer.from("late audio"));
+    await t.waitFor(() => assert(state.stopping));
+    if (cancel) {
+      browser.send("cancel");
+      await closed;
+    }
+    state.handlers.transcript("user", " Actually no.");
+    drain.resolve(false);
+    if (!cancel) {
+      await t.waitFor(() => assert(events.some(e => e.type === "review" && e.complete === false)));
+      assert.deepEqual(sent, []);
+      browser.send("confirm");
+      await closed;
+    }
+    assert.deepEqual(sent, cancel ? [] : ["user: Yes. Actually no."]);
+    assert.deepEqual(state.audio, []);
+    assert.equal(state.closed, 1);
+  }
+});
+
+test("JSON credentials, plain and typed private keys, and raw tool arguments stay out of the Live setup", () => {
+  const json = JSON.stringify({ password: 'demo with "quotes" and spaces', client_secret: "hidden-client" });
+  const pem = "-----BEGIN PRIVATE KEY-----\nhidden-material\n-----END PRIVATE KEY-----";
+  const latest = "Valid reply";
+  const ctx = buildDiscussionContext([
+    { type: "compaction", summary: json },
+    { type: "message", message: { role: "user", content: pem } },
+    { type: "message", message: { role: "assistant", content: [
+      { type: "toolCall", name: "special", arguments: { value: "hidden-argument" } },
+      { type: "toolCall", name: "bash", arguments: { command: "echo hidden-bash" } },
+    ] } },
+    { type: "message", message: { role: "assistant", content: latest + " " + json, stopReason: "stop" } },
+  ]);
+  const prompt = liveSetup(profile, ctx).setup.systemInstruction.parts[0].text;
+  assert.match(prompt, /Valid reply/);
+  assert.match(prompt, /\[tools: special, bash\]/);
+  assert.doesNotMatch(prompt, /hidden|demo with|quotes|spaces/);
+  assert.equal(redactSecrets("-----BEGIN RSA PRIVATE KEY-----\nunfinished"), "[REDACTED_PRIVATE_KEY]");
+});
+
+test("manual read-aloud and previews stay silent until the active discussion ends", async () => {
+  const h = extension({ settings: cloudSettings });
+  await h.run("discuss-browser");
+  await h.run("vorlesen", "toggle");
+  assert.match(h.state.notices.at(-1), /End or discard/);
+  const replies = ["Read aloud · Preview voice", "Close"];
+  h.ctx.ui.select = async (_prompt, options) => {
+    const choice = replies.shift();
+    assert(options.includes(choice));
+    return choice;
+  };
+  h.ctx.ui.confirm = async () => true;
+  await h.run("discuss-settings");
+  assert.equal(replies.length, 0);
+  assert.equal(h.state.synthesized, 0);
+  h.state.options.ended({ seconds: 0, usd: 0, sent: false });
+  await h.run("read-aloud", "toggle");
+  assert.equal(h.state.synthesized, 1);
 });

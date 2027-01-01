@@ -107,8 +107,9 @@ export async function runOverlayDiscussion(
 ): Promise<OverlayDiscussionResult> {
 	return ctx.ui.custom<OverlayDiscussionResult>(
 		(tui, theme, keybindings, done) => {
-			let phase: "starting" | "connecting" | "live" | "error" = "starting";
+			let phase: "starting" | "connecting" | "live" | "draining" | "review" | "error" = "starting";
 			let errorText: string | undefined;
+			let acknowledged = false;
 			let deviceName = "Default microphone";
 			let aecActive = false;
 			let aecSupported = false;
@@ -165,6 +166,26 @@ export async function runOverlayDiscussion(
 				redraw();
 			};
 
+			const review = async () => {
+				if (!live || closed || phase !== "live") return;
+				phase = "draining";
+				audio?.close();
+				audio = undefined;
+				redraw();
+				acknowledged = await live.finishInput();
+				if (closed || errorText) return;
+				live.close();
+				live = undefined;
+				if (!turns.some(turn => turn.role === "user")) {
+					finish(false, "No transcribed user speech. Nothing sent to Pi.");
+					return;
+				}
+				phase = "review";
+				scrollOffset = 0;
+				clearInterval(tick);
+				redraw();
+			};
+
 			tick = setInterval(() => {
 				if (!closed && (startedAt > 0 || speakingUntil > 0)) redraw();
 			}, 250);
@@ -181,7 +202,7 @@ export async function runOverlayDiscussion(
 							redraw();
 						},
 						mic: pcm => {
-							if (closed) return;
+							if (closed || phase !== "live") return;
 							const half = Math.floor(pcm.length / 4) * 2;
 							const slices = muted ? [0, 0] : [
 								pcmRmsLevel(pcm.subarray(0, half)),
@@ -234,7 +255,7 @@ export async function runOverlayDiscussion(
 							redraw();
 						},
 						transcript: (role, text) => {
-							if (closed) return;
+							if (closed || phase === "review") return;
 							recordTranscript(role, text);
 							redraw();
 						},
@@ -284,7 +305,9 @@ export async function runOverlayDiscussion(
 
 					// Status row
 					const speaking = phase === "live" && Date.now() < speakingUntil;
-					const statusLabel = phase === "starting" ? "Starting audio…"
+					const statusLabel = phase === "draining" ? "Finishing transcript…"
+						: phase === "review" ? (acknowledged ? "Check transcript" : "Check last words")
+						: phase === "starting" ? "Starting audio…"
 						: phase === "connecting" ? "Connecting to Gemini Live…"
 							: phase === "error" ? "Error"
 								: muted ? "Muted"
@@ -310,7 +333,9 @@ export async function runOverlayDiscussion(
 					const ctxLabel = typeof reply !== "string" && reply.turnCount
 						? ` · Context: ${reply.turnCount} ${reply.turnCount === 1 ? "turn" : "turns"} (${((reply.chars ?? reply.latest.length) / 1000).toFixed(1)}k)`
 						: "";
-					const infoPlain = fitPlain(`Mic: ${deviceName} · ${modeLabel}${ctxLabel}`, inner);
+					const infoPlain = fitPlain(phase === "review" && !acknowledged
+						? "Last words may be missing. Check before sending."
+						: `Mic: ${deviceName} · ${modeLabel}${ctxLabel}`, inner);
 					const infoRow = row(Array.from(infoPlain).length, theme.fg("dim", infoPlain));
 
 					// Transcript area
@@ -322,7 +347,7 @@ export async function runOverlayDiscussion(
 						}
 					} else if (turns.length === 0) {
 						const hint = phase === "live"
-							? "Listening… speak naturally, or press Enter to finish."
+							? "Listening… speak naturally, or press Enter to review."
 							: "Opening native macOS audio and connecting to Gemini Live…";
 						for (const l of wrapPlain(hint, inner)) {
 							const f = fitPlain(l, inner);
@@ -361,11 +386,10 @@ export async function runOverlayDiscussion(
 
 					// Footer hint row
 					const aecHint = aecSupported ? `   h AEC: ${aecActive ? "on" : "off"}` : "";
-					const footerText = phase === "error"
-						? (turns.some(t => t.role === "user")
-							? "Enter Send transcript so far   Esc Close"
-							: "Enter / Esc Close")
-						: `Enter End & send   Esc Discard   m ${muted ? "Unmute" : "Mute"}${aecHint}`;
+					const footerText = phase === "error" ? "Enter / Esc Close"
+						: phase === "review" ? "Enter Send to Pi   Esc Discard"
+						: phase !== "live" ? "Esc Discard"
+						: `Enter Review   Esc Discard   m ${muted ? "Unmute" : "Mute"}${aecHint}`;
 					const footerPlain = fitPlain(footerText, inner);
 					const footerRow = row(Array.from(footerPlain).length, theme.fg("dim", padRight(footerPlain, 0)));
 
@@ -374,7 +398,9 @@ export async function runOverlayDiscussion(
 
 				handleInput(data: string): void {
 					if (keybindings.matches(data, "tui.select.confirm")) {
-						finish(true, errorText);
+						if (phase === "review") finish(true);
+						else if (phase === "error") finish(false, errorText);
+						else if (phase === "live") void review().catch(() => fail("Could not finalize the transcript."));
 						return;
 					}
 					if (keybindings.matches(data, "tui.select.cancel")) {

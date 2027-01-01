@@ -1,3 +1,5 @@
+import { redactSecrets } from "./redact.ts";
+
 export const maxText = 3500;
 const truncationSuffix = " … Der Rest steht im Chat.";
 
@@ -28,7 +30,7 @@ export function cleanMarkdown(markdown: string) {
 }
 
 export function speechText(markdown: string) {
-	const text = cleanMarkdown(markdown);
+	const text = cleanMarkdown(redactSecrets(markdown));
 	if (text.length <= maxText) return text;
 	const end = text.slice(0, maxText).search(/\s+\S*$/);
 	return text.slice(0, end > 0 ? end : maxText).trimEnd() + truncationSuffix;
@@ -120,6 +122,7 @@ export class StreamChunker {
 	private chunksEmitted = 0;
 	private emittedChars = 0;
 	private truncated = false;
+	private holdForRedaction = false;
 
 	constructor(options: ChunkerOptions = {}) {
 		this.minFirstChunk = options.minFirstChunk ?? 100;
@@ -131,6 +134,13 @@ export class StreamChunker {
 	push(delta: string): string[] {
 		if (!delta || this.truncated) return [];
 		this.consumeMarkdown(delta);
+		// A secret may span deltas, sentences or the chunk budget. Keep the original
+		// text until flush so a partially received credential cannot leak its suffix.
+		if (this.holdForRedaction) return [];
+		if (redactSecrets(this.pending) !== this.pending || /-----BEGIN|\b(?:bearer|password|passwd|secret|token|api[_-]?key|[\w-]+[_-](?:token|secret|key))["']?\s*[:=]?\s*$/i.test(this.pending)) {
+			this.holdForRedaction = true;
+			return [];
+		}
 		return this.drain(false);
 	}
 
@@ -144,6 +154,7 @@ export class StreamChunker {
 			}
 			this.fenceProbe = "";
 		}
+		this.pending = redactSecrets(this.pending);
 		return this.drain(true);
 	}
 

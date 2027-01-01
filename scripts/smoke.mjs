@@ -20,7 +20,7 @@ try {
   run(npm, ["install", "--prefer-offline", "--omit=peer", "--no-audit", "--no-fund", join(tmp, pack.filename)], tmp);
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const installed = join(tmp, "node_modules", ...pkg.name.split("/"));
-  for (const file of ["index.ts", "chunker.ts", "settings.ts", "speech.ts", "pane.ts", "player.ts", "play.ps1", "live.ts", "discussion.ts", "discussion.html", "audio-macos.swift", "audio-macos.ts", "overlay.ts"]) {
+  for (const file of ["index.ts", "chunker.ts", "redact.ts", "settings.ts", "speech.ts", "pane.ts", "player.ts", "play.ps1", "live.ts", "discussion.ts", "discussion.html", "audio-macos.swift", "audio-macos.ts", "overlay.ts"]) {
     assert(existsSync(join(installed, "extensions/vorlesen", file)), `Missing ${file}`);
   }
   for (const dep of ["google-auth-library", "ws"]) {

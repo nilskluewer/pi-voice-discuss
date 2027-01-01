@@ -91,6 +91,16 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	let active: SpeechPipeline | undefined;
 	let streamSession: StreamSession | undefined;
 	let discussion: Discussion | undefined;
+	let openingDiscussion = false;
+	let overlayActive = false;
+
+	function discussing() {
+		return openingDiscussion || overlayActive || Boolean(discussion);
+	}
+
+	function checkPlaybackAllowed() {
+		if (discussing()) throw new Error("End or discard the current discussion before starting read-aloud.");
+	}
 
 	function status(ctx: ExtensionContext) {
 		ctx.ui.setStatus("vorlesen", enabled && settings
@@ -113,6 +123,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	}
 
 	function startPipeline(ctx: ExtensionContext, target: Settings, preview = false): SpeechPipeline {
+		checkPlaybackAllowed();
 		deps.ensureSupportedPlatform();
 		const previous = active;
 		previous?.abort();
@@ -269,10 +280,12 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 						ctx.ui.notify("Read Aloud is off.", "info");
 						return;
 					}
+					checkPlaybackAllowed();
 					deps.ensureSupportedPlatform();
 					if (!settings) throw new Error("Run /read-aloud to choose a provider first.");
 					let apiKey: string | undefined;
 					if (settings.provider === "api") apiKey = await deps.readApiKey(settings.api!.auth);
+					checkPlaybackAllowed();
 					enabled = true;
 					status(ctx);
 					if (isIdle(ctx)) {
@@ -294,7 +307,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 				const save = async (next: Settings) => {
 					const profileChanged = !settings || settings.provider !== next.provider
 						|| JSON.stringify(settings[settings.provider]) !== JSON.stringify(next[next.provider]);
-					if (profileChanged && (discussion || overlayActive)) {
+					if (profileChanged && discussing()) {
 						throw new Error("End or discard the current discussion before changing the voice profile.");
 					}
 					const speechChanged = !settings || settings.provider !== next.provider
@@ -343,15 +356,18 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	pi.registerCommand("read-aloud", command);
 	pi.registerCommand("vorlesen", { ...command, description: "Vorlese-Einstellungen öffnen, oder /vorlesen toggle" });
 
-	let overlayActive = false;
 	async function startVoiceDiscussion(ctx: ExtensionContext, forceBrowser = false) {
-		if (overlayActive) return;
+		if (overlayActive || openingDiscussion) return;
+		openingDiscussion = true;
 		try {
 			if (!loaded) {
 				settings = await deps.loadSettings();
 				loaded = true;
 			}
-			if (!settings) return await command.handler("", ctx);
+			if (!settings) {
+				openingDiscussion = false;
+				return await command.handler("", ctx);
+			}
 			const profile = settings[settings.provider]!;
 			const material = buildDiscussionContext(ctx.sessionManager.getBranch());
 			if (!material) throw new Error("There is no reply to discuss yet. Wait for Pi to finish a reply.");
@@ -397,6 +413,8 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 			ctx.ui.notify(`Discussion page: ${current.url}`, "info");
 		} catch (error) {
 			ctx.ui.notify(error instanceof Error ? error.message : "The discussion could not start.", "warning");
+		} finally {
+			openingDiscussion = false;
 		}
 	}
 
@@ -433,7 +451,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	});
 
 	pi.on("message_start", (event) => {
-		if (!enabled || !settings || discussion || overlayActive || event.message.role !== "assistant") return;
+		if (!enabled || !settings || discussing() || event.message.role !== "assistant") return;
 		cancelStream();
 		streamSession = {
 			chunker: new StreamChunker(),
@@ -489,7 +507,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 			session?.pipeline?.abort();
 			return;
 		}
-		if (discussion || overlayActive || !enabled || !settings) return;
+		if (discussing() || !enabled || !settings) return;
 		const entry = lastAssistant(ctx);
 		if (!entry || entry.type !== "message" || entry.id === previousAnswerId
 			|| entry.message.role !== "assistant" || entry.message.stopReason !== "stop") return;

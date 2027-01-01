@@ -37,7 +37,7 @@
 <footer>
 	<button id="button">Start</button>
 	<button id="cancel" class="secondary" hidden>Discard</button>
-	<span id="status">Uses your microphone. Audio and recent Pi context go to {{provider}}. Only End &amp; send shares the transcript with Pi.</span>
+	<span id="status">Uses your microphone. Audio and recent Pi context go to {{provider}}. Review the transcript before sending it to Pi.</span>
 	<div id="level" aria-hidden="true"><i></i></div>
 </footer>
 <script>
@@ -46,8 +46,21 @@ const log = $("log"), button = $("button"), cancel = $("cancel"), status = $("st
 const labels = { user: "user", model: "assistant" };
 const worklet = `
 registerProcessor("mic", class extends AudioWorkletProcessor {
-	constructor() { super(); this.out = new Int16Array(1600); this.n = 0; this.sum = 0; this.count = 0; this.phase = 0; }
+	constructor() {
+		super();
+		this.out = new Int16Array(1600); this.n = 0; this.sum = 0; this.count = 0; this.phase = 0;
+		this.port.onmessage = ({ data }) => {
+			if (data !== "finish" || this.stopped) return;
+			this.stopped = true;
+			if (this.n) {
+				const buf = this.out.slice(0, this.n).buffer;
+				this.port.postMessage(buf, [buf]);
+			}
+			this.port.postMessage("finished");
+		};
+	}
 	process([input]) {
+		if (this.stopped) return false;
 		const ch = input[0];
 		if (!ch) return true;
 		for (let i = 0; i < ch.length; i++) {
@@ -194,6 +207,8 @@ registerProcessor("player", class extends AudioWorkletProcessor {
 });`;
 let socket, context, stream, micSource, micNode, playerNode, timer, startedAt, usd = 0, lastRole, lastLine, ended = false;
 
+let micRequest = 0, stopping = false, reviewing = false, flushTimer;
+
 function line(role, text, append) {
 	const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
 	if (append && lastRole === role) lastLine.textContent += text;
@@ -212,9 +227,10 @@ function meta() {
 	const s = Math.floor((Date.now() - startedAt) / 1000);
 	$("meta").textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} · about $${usd.toFixed(3)}`;
 }
-async function refreshMics(activeId) {
+async function refreshMics(activeId, request) {
 	if (!navigator.mediaDevices?.enumerateDevices) return;
 	const devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audioinput");
+	if (request !== micRequest) return;
 	if (devices.length <= 1) { micSelect.hidden = true; return; }
 	const selected = activeId || micSelect.value;
 	micSelect.innerHTML = "";
@@ -238,33 +254,58 @@ function micConstraints() {
 	if (micSelect.value) constraints.deviceId = { exact: micSelect.value };
 	return { audio: constraints };
 }
+function stopTracks(source) {
+	source?.getTracks().forEach(track => track.stop());
+}
 async function openMic() {
+	const request = ++micRequest;
 	const next = await navigator.mediaDevices.getUserMedia(micConstraints());
-	micSource?.disconnect();
-	stream?.getTracks().forEach(track => track.stop());
-	stream = next;
-	const trackId = stream.getAudioTracks()[0]?.getSettings?.().deviceId;
-	await refreshMics(trackId);
-	if (context && micNode) {
-		micSource = context.createMediaStreamSource(stream);
-		micSource.connect(micNode);
+	// Permission prompts and device switches can resolve after a newer
+	// request, Discard, or the end of recording. Never adopt a stale stream.
+	if (request !== micRequest || ended || stopping) {
+		stopTracks(next);
+		return;
 	}
+	let source;
+	try {
+		if (context && micNode) {
+			source = context.createMediaStreamSource(next);
+			source.connect(micNode);
+		}
+	} catch (error) {
+		stopTracks(next);
+		throw error;
+	}
+	micSource?.disconnect();
+	stopTracks(stream);
+	stream = next;
+	micSource = source;
+	const trackId = next.getAudioTracks()[0]?.getSettings?.().deviceId;
+	// Discovery is optional; a failed enumeration must not orphan a track.
+	void refreshMics(trackId, request).catch(() => { if (request === micRequest) micSelect.hidden = true; });
+}
+function stopMic() {
+	++micRequest;
+	micSource?.disconnect();
+	micSource = undefined;
+	stopTracks(stream);
+	stream = undefined;
+	micSelect.disabled = true;
+	headphones.disabled = true;
 }
 function end(message, sent) {
 	if (ended) return;
 	ended = true;
 	clearInterval(timer);
+	clearTimeout(flushTimer);
 	playerNode?.port.postMessage("clear");
-	micSource?.disconnect();
-	stream?.getTracks().forEach(track => track.stop());
+	stopMic();
 	context?.close();
 	socket?.close();
 	bar.style.transform = "";
 	button.disabled = true;
 	button.textContent = "Ended";
 	cancel.hidden = true;
-	micSelect.disabled = true;
-	headphones.disabled = true;
 	status.textContent = message || (sent ? "Transcript sent to Pi." : "Ended. Run /discuss in Pi to start again.");
 }
 async function start() {
@@ -277,6 +318,7 @@ async function start() {
 		status.textContent = "Microphone access is needed. Allow it and press Start again.";
 		return;
 	}
+	if (ended || !stream) return;
 	context = new AudioContext({ latencyHint: "interactive" });
 	if (context.state === "suspended") await context.resume();
 	const url = URL.createObjectURL(new Blob([worklet], { type: "text/javascript" }));
@@ -292,6 +334,11 @@ async function start() {
 	socket.binaryType = "arraybuffer";
 	micNode.port.onmessage = ({ data }) => {
 		if (ended) return;
+		if (data === "finished") {
+			clearTimeout(flushTimer);
+			if (socket.readyState === WebSocket.OPEN) socket.send("end");
+			return;
+		}
 		if (socket.readyState === WebSocket.OPEN) socket.send(data);
 		const samples = new Int16Array(data);
 		let sum = 0;
@@ -300,14 +347,17 @@ async function start() {
 	};
 	socket.onclose = () => end();
 	socket.onmessage = ({ data }) => {
-		if (typeof data !== "string") return playerNode.port.postMessage(data, [data]);
+		if (typeof data !== "string") {
+			if (!stopping) playerNode.port.postMessage(data, [data]);
+			return;
+		}
 		const event = JSON.parse(data);
 		if (event.type === "ready") {
 			startedAt = Date.now();
 			timer = setInterval(meta, 1000);
 			meta();
 			button.disabled = false;
-			button.textContent = "End & send";
+			button.textContent = "Stop & review";
 			cancel.hidden = false;
 			status.textContent = "Listening. You can interrupt at any time.";
 		}
@@ -315,6 +365,16 @@ async function start() {
 		if (event.type === "turnComplete") playerNode.port.postMessage("flush");
 		if (event.type === "transcript") line(event.role, event.text, true);
 		if (event.type === "cost") { usd = event.usd; meta(); }
+		if (event.type === "review") {
+			clearInterval(timer);
+			context?.close();
+			context = undefined;
+			reviewing = true;
+			button.disabled = false;
+			button.textContent = "Send to Pi";
+			status.textContent = event.complete ? "Check the transcript before sending." : "The last words may be missing. Check before sending.";
+			log.scrollTop = log.scrollHeight;
+		}
 		if (event.type === "ended") end(event.error, event.sent);
 	};
 }
@@ -322,12 +382,20 @@ micSelect.onchange = () => { if (stream && !ended) openMic().catch(() => {}); };
 headphones.onchange = () => { if (stream && !ended) openMic().catch(() => {}); };
 button.onclick = () => {
 	if (!socket) { start().catch(error => end(error.message)); return; }
-	if (socket.readyState === WebSocket.OPEN) socket.send("end");
-	else end();
+	if (socket.readyState !== WebSocket.OPEN) { end(); return; }
+	button.disabled = true;
+	if (reviewing) { socket.send("confirm"); return; }
+	if (stopping) return;
+	stopping = true;
+	stopMic();
+	playerNode.port.postMessage("clear");
+	status.textContent = "Waiting for the last words…";
+	flushTimer = setTimeout(() => end("Could not finish audio. Nothing sent to Pi."), 2000);
+	micNode.port.postMessage("finish");
 };
 cancel.onclick = () => {
 	if (socket?.readyState === WebSocket.OPEN) socket.send("cancel");
-	else end("Discarded. Nothing sent to Pi.", false);
+	end("Discarded. Nothing sent to Pi.", false);
 };
 </script>
 </html>
