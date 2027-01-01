@@ -249,7 +249,7 @@ export async function runOverlayDiscussion(
 					}
 					audio = nativeAudio;
 					// No session material leaves Pi until both local audio devices are ready.
-					limit = setTimeout(() => fail("Audio startup timed out. Check microphone permissions and the default audio devices."), 20_000);
+					limit = setTimeout(() => fail("No microphone signal. Check mute, microphone permissions and the default audio devices."), 20_000);
 					await audioReady;
 					clearTimeout(limit);
 					if (closed || errorText) return;
@@ -372,7 +372,9 @@ export async function runOverlayDiscussion(
 					} else if (turns.length === 0) {
 						const hint = phase === "live"
 							? "Listening… speak naturally, or press Enter to review."
-							: "Opening audio devices and connecting to Gemini Live…";
+							: phase === "starting" && process.platform !== "darwin"
+								? "Checking microphone locally. If this stays open, unmute and say hello. Wait for Listening before asking your question."
+								: "Opening audio devices and connecting to Gemini Live…";
 						for (const l of wrapPlain(hint, inner)) {
 							const f = fitPlain(l, inner);
 							transcriptLines.push({ plainLen: Array.from(f).length, styled: theme.fg("muted", f) });

@@ -35,9 +35,18 @@ test("the real audio child transports PCM, mutes, interrupts and exits on review
     return worker;
   });
   t.after(() => audio.close());
+  // The null device emits silence. It must not start a Live session on its own.
+  const [silence] = await once(worker, "message");
+  assert(Buffer.isBuffer(silence));
+  assert.equal(ready, undefined);
+  assert.deepEqual(chunks, []);
+  const signal = Buffer.alloc(1280);
+  signal.writeInt16LE(1, 200);
+  worker.emit("message", signal);
+  assert.equal(ready.aec, false);
+  assert.deepEqual(chunks, []); // Drop the local microphone check.
   await t.waitFor(() => assert(chunks.length > 0 || errors.length > 0), { timeout: 6000 });
   assert.deepEqual(errors, []);
-  assert.equal(ready.aec, false);
   assert(Buffer.isBuffer(chunks[0]));
   assert.equal(chunks[0].length, 16000 * 2 * 0.04);
   audio.setMuted(true);

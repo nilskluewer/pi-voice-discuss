@@ -21,7 +21,7 @@ Requires Node.js 22.19+ and an interactive Pi terminal with `agent_settled` supp
 - **macOS** · The Swift audio helper compiles on first use with Apple Command Line Tools.
 - **Linux x64 / arm64** · Requires a working local audio device and the platform packages installed by npm. Under WSL the Linux side needs working audio input and output.
 
-On Windows and Linux, Pi runs the native `@audio/mic` and `@audio/speaker` drivers in a separate Node process. If either device fails to start, Pi shows an error before connecting to Gemini.
+On Windows and Linux, Pi runs the native `@audio/mic` and `@audio/speaker` drivers in a separate Node process. Pi waits for a non-silent microphone buffer before connecting to Gemini. If the local check stays open, unmute and say hello, then wait for **Listening** before asking a question. The check itself stays local. If no signal arrives within 20 seconds, Pi shows an error.
 
 ## Start a discussion
 

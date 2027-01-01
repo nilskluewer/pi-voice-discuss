@@ -52,14 +52,8 @@ try {
 		output = playAudio({ ...format, sampleRate: 24_000 });
 		device = "default microphone";
 		mic = capture({ ...format, sampleRate: 16_000, backlog: 500 });
-		let ready = false;
 		for await (const pcm of mic) {
 			if (closed || !process.connected) break;
-			// Wait for an actual input buffer before Pi sends session context.
-			if (!ready) {
-				ready = true;
-				process.send({ ready: "System default" });
-			}
 			if (!muted && !process.send(Buffer.from(pcm))) {
 				stop("Microphone stream stalled. Restart the discussion.");
 				break;

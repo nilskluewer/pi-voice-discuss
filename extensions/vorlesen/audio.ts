@@ -20,6 +20,7 @@ export function startDeviceAudio(handlers: AudioHandlers, spawnWorker = fork): N
 	});
 	let closed = false;
 	let muted = false;
+	let ready = false;
 	const close = () => {
 		if (closed) return;
 		closed = true;
@@ -39,12 +40,20 @@ export function startDeviceAudio(handlers: AudioHandlers, spawnWorker = fork): N
 		closed = true;
 		handlers.closed("Audio helper stopped. Check your default microphone and speakers.");
 	});
-	child.on("message", (data: Buffer | { error: string } | { ready: string }) => {
+	child.on("message", (data: Buffer | { error: string }) => {
 		if (closed) return;
 		if (Buffer.isBuffer(data)) {
-			if (!muted) handlers.mic(data);
-		} else if ("error" in data) failed(data.error);
-		else handlers.ready({ device: data.ready, aec: false });
+			if (muted) return;
+			if (!ready) {
+				// Some drivers supply endless zeroes when no input device is available.
+				// Do not connect or forward the local microphone check to Gemini.
+				if (!data.some(byte => byte !== 0)) return;
+				ready = true;
+				handlers.ready({ device: "System default", aec: false });
+				return;
+			}
+			handlers.mic(data);
+		} else failed(data.error);
 	});
 	const send = (data: Buffer | string) => {
 		if (!closed && child.connected) child.send(data, err => {
