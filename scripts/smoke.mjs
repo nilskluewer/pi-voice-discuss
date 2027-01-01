@@ -20,10 +20,10 @@ try {
   run(npm, ["install", "--prefer-offline", "--omit=peer", "--no-audit", "--no-fund", join(tmp, pack.filename)], tmp);
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const installed = join(tmp, "node_modules", ...pkg.name.split("/"));
-  for (const file of ["index.ts", "chunker.ts", "redact.ts", "settings.ts", "speech.ts", "pane.ts", "player.ts", "play.ps1", "live.ts", "discussion.ts", "discussion.html", "audio-macos.swift", "audio-macos.ts", "overlay.ts"]) {
+  for (const file of ["index.ts", "chunker.ts", "redact.ts", "settings.ts", "speech.ts", "pane.ts", "player.ts", "play.ps1", "live.ts", "discussion.ts", "audio.ts", "audio-worker.mjs", "audio-macos.swift", "audio-macos.ts", "overlay.ts"]) {
     assert(existsSync(join(installed, "extensions/vorlesen", file)), `Missing ${file}`);
   }
-  for (const dep of ["google-auth-library", "ws"]) {
+  for (const dep of ["google-auth-library", "ws", "@audio/mic", "@audio/speaker"]) {
     assert(
       existsSync(join(tmp, "node_modules", dep, "package.json")) ||
       existsSync(join(installed, "node_modules", dep, "package.json")),
@@ -45,9 +45,11 @@ try {
     try { return [JSON.parse(line)]; } catch { return []; }
   }).find(event => event.type === "response" && event.command === "get_commands");
   assert(response?.success, output);
-  for (const name of ["read-aloud", "vorlesen", "discuss", "discuss-settings", "discuss-browser", "besprechen"]) {
+  for (const name of ["read-aloud", "vorlesen", "discuss", "discuss-settings", "besprechen"]) {
     assert(response.data.commands.some(command => command.source === "extension" && command.name === name), output);
   }
+  assert(!response.data.commands.some(command => command.name === "discuss-browser"));
+  assert(!existsSync(join(installed, "extensions/vorlesen/discussion.html")));
   console.log("Packed extension registers its commands in Pi.");
 } finally {
   rmSync(tmp, { recursive: true, force: true });

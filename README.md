@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-voice-discuss?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-voice-discuss)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 
-Talk through a [Pi](https://pi.dev) reply with Gemini Live. Run `/discuss` to hear a short summary, ask questions and decide what to change. **Stop & review** stops the microphone. **Send to Pi** adds the reviewed conversation to your current Pi session as one user message. **Discard** leaves it out.
+Talk through a [Pi](https://pi.dev) reply with Gemini Live in the Pi terminal. Run `/discuss` to hear a short summary, ask questions and decide what to change. **Enter** stops the microphone for review. **Enter** again adds the conversation to Pi as one user message. **Esc** discards it.
 
 Pi Voice Discuss was previously **Pi Read Aloud**. It still reads replies aloud, now sentence by sentence while Pi is writing.
 
@@ -15,15 +15,21 @@ pi install npm:@nilskluewer/pi-voice-discuss
 
 **Upgrading from Pi Read Aloud?** First run `pi remove npm:@nilskluewer/pi-read-aloud` if you installed the old npm package. If you installed from the old GitHub repository, remove that install before switching to [pi-voice-discuss](https://github.com/nilskluewer/pi-voice-discuss). Move any standalone `vorlesen` extension out of Pi's extensions directory. Your existing `~/.pi/agent/pi-read-aloud.json` and `vorlesen.key` still work.
 
-Requires Node.js 22.19+ and Pi with `agent_settled` support. On Windows, discussions use a browser with microphone access on `127.0.0.1`. On macOS, the native Pi overlay compiles a Swift audio helper on first use (requires Apple Command Line Tools). Use `/discuss-browser` to skip the helper.
+Requires Node.js 22.19+ and an interactive Pi terminal with `agent_settled` support. Audio uses the default input and output devices on the machine running Pi.
+
+- **Windows x64** · Allow microphone access for desktop apps in Windows settings. Use x64 Node.js and install npm optional dependencies. Headphones are recommended to prevent feedback.
+- **macOS** · The Swift audio helper compiles on first use with Apple Command Line Tools.
+- **Linux x64 / arm64** · Requires a working local audio device and the platform packages installed by npm. Under WSL the Linux side needs working audio input and output.
+
+On Windows and Linux, Pi runs the native `@audio/mic` and `@audio/speaker` drivers in a separate Node process. Pi waits for a non-silent microphone buffer before connecting to Gemini. If the local check stays open, unmute and say hello, then wait for **Listening** before asking a question. The check itself stays local. If no signal arrives within 20 seconds, Pi shows an error.
 
 ## Start a discussion
 
 1. Run `/discuss-settings` and choose a provider, credentials and voice. To change providers, select **Switch provider** at the top. The **Voice discussion** and **Read aloud** sections have independent model and voice settings. You don't need to turn on read-aloud to discuss a reply.
-2. Run `/discuss` or `/besprechen`, or press **Ctrl+Shift+V**. If the browser opens, press **Start** and allow microphone access.
-3. Talk through the reply. In the macOS overlay, **M** or **Space** mutes the mic, **H** toggles headphone mode when supported, and **↑/↓** scrolls the transcript.
-4. Press **Enter** or **Stop & review**. The microphone stops and the extension waits up to 2.5 seconds for final input transcription. Some providers omit the completion signal. Check the last words carefully, especially if you see a warning.
-5. Press **Enter** again or **Send to Pi** to send both speakers’ turns under `[Voice discussion]`. Pi queues this as a follow-up if busy. **Esc** or **Discard** cancels, including while waiting for the last words. Without transcribed user speech nothing is sent to Pi.
+2. Run `/discuss` or `/besprechen`, or press **Ctrl+Shift+V**. This opens the Pi overlay and starts the microphone. The selected provider receives audio and recent Pi context.
+3. **M** or **Space** mutes the mic. **↑/↓** scrolls the transcript. On macOS **H** toggles headphone mode when echo cancellation is available.
+4. Press **Enter** to stop the microphone and review the transcript. The extension waits up to 2.5 seconds for final input transcription. Check the last words carefully, especially if you see a warning.
+5. Press **Enter** again to send both speakers’ turns under `[Voice discussion]`. Pi queues this as a follow-up if busy. **Esc** cancels, including while waiting for the last words. Without transcribed user speech nothing is sent to Pi.
 
 ## Providers and models
 
@@ -34,7 +40,7 @@ Requires Node.js 22.19+ and Pi with `agent_settled` support. On Windows, discuss
 
 **Discussion voice:** Each provider remembers a separate voice for each Live model. Until you pick one, your existing voice is preserved. All models offer 30 standard presets. On `gemini-live-1` and `gemini-4-live`, choose **Browse Gemini voice library** to load the extended catalog by accent, including German and English. This requests voice metadata only. **Preview voice** uses the read-aloud voice, not the Live voice.
 
-**Shared Gemini key:** `GEMINI_API_KEY` takes precedence, followed by an existing Web Search `gemini.key` entry and then Pi’s `google.key` in `~/.pi/agent/auth.json`. Use a literal API key or supply it via the environment; command references are not executed. **Check Gemini API key** tests model catalog access without sending audio or chat. Existing environment-only and legacy file profiles stay pinned until you change Authentication. Keep `auth.json` private.
+**Shared Gemini key:** `GEMINI_API_KEY` takes precedence, followed by an existing Web Search `gemini.key` entry and then Pi’s `google.key` in `~/.pi/agent/auth.json`. Use a literal API key or supply it via the environment; command references are not executed. **Check Gemini API key** tests model catalog access without sending audio or chat. The result stays in the settings row. A successful check does not verify Live or TTS quota. Existing environment-only and legacy file profiles stay pinned until you change Authentication. Keep `auth.json` private.
 
 For Google Cloud, choose Application Default Credentials (for example, `gcloud auth application-default login`), service account impersonation via ADC, or an absolute path to a service account JSON key file. The `eu` and `us` options use their respective multi-region endpoints.
 
@@ -42,7 +48,7 @@ Settings are saved to `~/.pi/agent/pi-voice-discuss.json`. Pi reads the legacy `
 
 ### What gets shared
 
-A discussion sends microphone audio and recent session context to the selected provider. Context includes the latest reply (up to 12,000 characters), recent user and assistant turns, summaries and tool names with failure indicators (up to 24,000 characters in total). Tool arguments and raw results are excluded. Text in messages and summaries can still mention paths, commands or sensitive data. Filtering known credentials is best effort. Only share sessions suitable for the selected provider. Both the overlay and browser use a snapshot of the last completed reply and its history. If Pi is still working, the unfinished turn and any later replies stay out of the discussion. Start a new discussion to include a newer reply. Discussions stop after 10 minutes. A disconnect or timeout never sends the transcript automatically. Discarding does not undo data already sent to Google.
+A discussion sends microphone audio and recent session context to the selected provider. Context includes the latest reply (up to 12,000 characters), recent user and assistant turns, summaries and tool names with failure indicators (up to 24,000 characters in total). Tool arguments and raw results are excluded. Text in messages and summaries can still mention paths, commands or sensitive data. Filtering known credentials is best effort. Only share sessions suitable for the selected provider. The overlay uses a snapshot of the last completed reply and its history. If Pi is still working, the unfinished turn and any later replies stay out of the discussion. Start a new discussion to include a newer reply. Discussions stop after 10 minutes. A disconnect or timeout never sends the transcript automatically. Discarding does not undo data already sent to Google.
 
 ## Streaming read-aloud
 
@@ -59,4 +65,4 @@ Speech starts off in every session. When enabled, it sends cleaned reply chunks 
 
 ## Development
 
-Run `npm ci --omit=peer` and `npm test`. With Pi installed globally, `npm run smoke` packs and installs the extension in a temporary directory and checks all six commands over Pi RPC. Tests use mock providers and local WebSockets. A real voice session requires microphone access and provider credentials.
+Run `npm ci --omit=peer` and `npm test`. With Pi installed globally, `npm run smoke` packs and installs the extension in a temporary directory and checks all five commands over Pi RPC. Tests use mock providers and local WebSockets. A real voice session requires microphone access and provider credentials.

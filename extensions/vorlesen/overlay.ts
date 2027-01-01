@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { pcmRmsLevel, startMacAudio, type NativeAudio } from "./audio-macos.ts";
+import { startNativeAudio } from "./audio.ts";
+import { pcmRmsLevel, type NativeAudio } from "./audio-macos.ts";
 import { formatTranscript, type TranscriptTurn } from "./discussion.ts";
 import { connectLive, type DiscussionMaterial, type LiveConnection } from "./live.ts";
 import { liveModel, type LiveProfile } from "./settings.ts";
@@ -11,7 +12,8 @@ export interface OverlayDiscussionOptions {
 	profile: LiveProfile;
 	reply: DiscussionMaterial;
 	connect?: typeof connectLive;
-	startAudio?: typeof startMacAudio;
+	startAudio?: typeof startNativeAudio;
+	signal?: AbortSignal;
 }
 
 export interface OverlayDiscussionResult {
@@ -103,7 +105,7 @@ function formatDuration(seconds: number): string {
 
 export async function runOverlayDiscussion(
 	ctx: ExtensionContext,
-	{ profile, reply, connect = connectLive, startAudio = startMacAudio }: OverlayDiscussionOptions,
+	{ profile, reply, signal, connect = connectLive, startAudio = startNativeAudio }: OverlayDiscussionOptions,
 ): Promise<OverlayDiscussionResult> {
 	return ctx.ui.custom<OverlayDiscussionResult>(
 		(tui, theme, keybindings, done) => {
@@ -126,6 +128,8 @@ export async function runOverlayDiscussion(
 			let live: LiveConnection | undefined;
 			let tick: NodeJS.Timeout | undefined;
 			let limit: NodeJS.Timeout | undefined;
+			let signalReady!: () => void;
+			const audioReady = new Promise<void>(resolve => { signalReady = resolve; });
 
 			const recordTranscript = (role: "user" | "model", text: string) => {
 				if (!text) return;
@@ -142,13 +146,27 @@ export async function runOverlayDiscussion(
 				if (!closed) tui.requestRender();
 			};
 
-			const finish = (deliver: boolean, error?: string) => {
-				if (closed) return;
-				closed = true;
+			const stop = () => {
+				signalReady();
 				clearInterval(tick);
 				clearTimeout(limit);
 				audio?.close();
 				live?.close();
+				audio = undefined;
+				live = undefined;
+			};
+
+			const dispose = () => {
+				if (closed) return;
+				closed = true;
+				signal?.removeEventListener("abort", cancel);
+				stop();
+			};
+
+			const cancel = () => finish(false);
+			const finish = (deliver: boolean, error?: string) => {
+				if (closed) return;
+				dispose();
 				const seconds = startedAt ? Math.round((Date.now() - startedAt) / 1000) : 0;
 				const transcript = deliver && turns.some(turn => turn.role === "user")
 					? formatTranscript(turns) || undefined
@@ -157,12 +175,10 @@ export async function runOverlayDiscussion(
 			};
 
 			const fail = (message: string) => {
-				if (closed) return;
+				if (closed || phase === "error") return;
 				phase = "error";
 				errorText = message;
-				audio?.close();
-				live?.close();
-				clearTimeout(limit);
+				stop();
 				redraw();
 			};
 
@@ -186,15 +202,21 @@ export async function runOverlayDiscussion(
 				redraw();
 			};
 
+			signal?.addEventListener("abort", cancel, { once: true });
 			tick = setInterval(() => {
 				if (!closed && (startedAt > 0 || speakingUntil > 0)) redraw();
 			}, 250);
 
 			void (async () => {
 				try {
+					if (signal?.aborted) {
+						queueMicrotask(cancel);
+						return;
+					}
 					const nativeAudio = await startAudio({
 						ready: info => {
-							if (closed) return;
+							if (closed || errorText) return;
+							signalReady();
 							deviceName = info.device;
 							aecActive = info.aec;
 							if (info.aec) aecSupported = true;
@@ -221,18 +243,19 @@ export async function runOverlayDiscussion(
 							fail(error || "Audio helper stopped.");
 						},
 					}, { headphones });
-					if (closed) {
+					if (closed || errorText) {
 						nativeAudio.close();
 						return;
 					}
 					audio = nativeAudio;
-					if (phase === "starting") {
-						phase = "connecting";
-						redraw();
-					}
+					// No session material leaves Pi until both local audio devices are ready.
+					limit = setTimeout(() => fail("No microphone signal. Check mute, microphone permissions and the default audio devices."), 20_000);
+					await audioReady;
+					clearTimeout(limit);
+					if (closed || errorText) return;
 					const connection = await connect(profile, reply, {
 						ready: () => {
-							if (closed) return;
+							if (closed || errorText) return;
 							phase = "live";
 							startedAt = Date.now();
 							limit = setTimeout(() => fail("The 10-minute limit was reached."), maxDurationMs);
@@ -269,7 +292,7 @@ export async function runOverlayDiscussion(
 							fail(error || "Gemini Live disconnected.");
 						},
 					});
-					if (closed) {
+					if (closed || errorText) {
 						connection.close();
 						return;
 					}
@@ -280,6 +303,7 @@ export async function runOverlayDiscussion(
 			})();
 
 			return {
+				dispose,
 				render(width: number): string[] {
 					const boxWidth = Math.max(32, width);
 					const inner = boxWidth - 4; // "│ " + content + " │"
@@ -329,13 +353,13 @@ export async function runOverlayDiscussion(
 						theme.fg(statusColor, leftStatusPlain) + " ".repeat(gap1) + theme.fg(waveActive ? "accent" : "dim", meterPlain),
 					);
 
-					const modeLabel = aecActive ? "Speakers (AEC)" : "Direct audio";
+					const modeLabel = aecActive ? "Speakers (AEC)" : "Headphones recommended";
 					const ctxLabel = typeof reply !== "string" && reply.turnCount
 						? ` · Context: ${reply.turnCount} ${reply.turnCount === 1 ? "turn" : "turns"} (${((reply.chars ?? reply.latest.length) / 1000).toFixed(1)}k)`
 						: "";
-					const infoPlain = fitPlain(phase === "review" && !acknowledged
-						? "Last words may be missing. Check before sending."
-						: `Mic: ${deviceName} · ${modeLabel}${ctxLabel}`, inner);
+					const infoPlain = fitPlain(phase === "review"
+						? (acknowledged ? "Microphone off. Check the transcript before sending." : "Last words may be missing. Check before sending.")
+						: phase === "error" ? "Microphone off." : `Mic: ${deviceName} · ${modeLabel}${ctxLabel}`, inner);
 					const infoRow = row(Array.from(infoPlain).length, theme.fg("dim", infoPlain));
 
 					// Transcript area
@@ -348,7 +372,9 @@ export async function runOverlayDiscussion(
 					} else if (turns.length === 0) {
 						const hint = phase === "live"
 							? "Listening… speak naturally, or press Enter to review."
-							: "Opening native macOS audio and connecting to Gemini Live…";
+							: phase === "starting" && process.platform !== "darwin"
+								? "Checking microphone locally. If this stays open, unmute and say hello. Wait for Listening before asking your question."
+								: "Opening audio devices and connecting to Gemini Live…";
 						for (const l of wrapPlain(hint, inner)) {
 							const f = fitPlain(l, inner);
 							transcriptLines.push({ plainLen: Array.from(f).length, styled: theme.fg("muted", f) });
@@ -374,7 +400,8 @@ export async function runOverlayDiscussion(
 						}
 					}
 
-					const bodyHeight = 12;
+					// Pi clips overlays to maxHeight. Keep the controls visible on short terminals.
+					const bodyHeight = Math.max(1, Math.min(12, Math.floor((tui.terminal?.rows ?? 26) * 0.75) - 7));
 					const maxScroll = Math.max(0, transcriptLines.length - bodyHeight);
 					if (scrollOffset > maxScroll) scrollOffset = maxScroll;
 					const endIdx = Math.max(0, transcriptLines.length - scrollOffset);

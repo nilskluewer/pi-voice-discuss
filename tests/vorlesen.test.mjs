@@ -752,3 +752,35 @@ test("read-aloud filters split JSON and private keys before Markdown cleanup and
   assert.doesNotMatch(result, /secret|private material|PRIVATE KEY/);
   assert.doesNotMatch(speechText(input.join("")), /secret|private material|PRIVATE KEY/);
 });
+
+test("the key check result survives reopening settings and resets when the key source changes", async t => {
+  const old = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "local-test-placeholder";
+  t.after(() => { if (old === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = old; });
+  let current = { version: 1, speed: 1, provider: "api", api };
+  const responses = [200, 403];
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: responses.shift() }));
+  const items = [];
+  const statuses = [];
+  const ui = {
+    notify() {},
+    setStatus(_key, message) { statuses.push(message); },
+    select: async (title, options) => {
+      if (title === "Developer API key source") return options.find(o => o.startsWith("Shared"));
+      const item = options.find(o => o.includes("Check Gemini API key"));
+      items.push(item);
+      if (items.length <= 2) return item;
+      if (items.length === 3) return options.find(o => o.includes("Authentication:"));
+      return "Close";
+    },
+  };
+  await showSettings(ui, {
+    load: () => current, save: async next => { current = next; }, enabled: () => false,
+  });
+  assert.equal(items.length, 4);
+  assert.match(items[1], /Catalog accessible/);
+  assert.match(items[2], /Failed \(HTTP 403\)/);
+  assert.equal(items[0], items[3]);
+  assert(!items.join("").includes("local-test-placeholder"));
+  assert.equal(statuses.at(-1), undefined);
+});
