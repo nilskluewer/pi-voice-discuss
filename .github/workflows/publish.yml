@@ -2,12 +2,35 @@ name: Publish
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths: ["package.json"]
 
 permissions:
   contents: read
 
 jobs:
+  tag_031:
+    if: github.repository == 'nilskluewer/pi-voice-discuss' && github.ref == 'refs/heads/main' && github.event.before == 'd19ebfe9ba60076331e02d6d366e7da4ce74d845' && github.event.head_commit.message == 'Release 0.3.1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Tag the approved 0.3.1 release without replacing an existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/contents/package.json?ref=$GITHUB_SHA" --jq .content | base64 --decode |
+            jq -e '.name == "@nilskluewer/pi-voice-discuss" and .version == "0.3.1"'
+          if ! gh api "$api/git/ref/tags/v0.3.1" --silent 2>/dev/null; then
+            gh api --method POST "$api/git/refs" -f ref=refs/tags/v0.3.1 -f sha="$GITHUB_SHA" --silent
+          fi
+          test "$(gh api "$api/git/ref/tags/v0.3.1" --jq .object.sha)" = "$GITHUB_SHA"
+
   publish:
+    needs: tag_031
+    if: "!cancelled() && (github.ref_type == 'tag' || needs.tag_031.result == 'success')"
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -19,7 +42,13 @@ jobs:
           persist-credentials: false
       - name: Verify the version and release commit
         run: |
-          test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            test "$version" = v0.3.1
+            test "$(git rev-parse "refs/tags/$version")" = "$GITHUB_SHA"
+          else
+            test "$GITHUB_REF_NAME" = "$version"
+          fi
           git merge-base --is-ancestor HEAD origin/main
       - uses: actions/setup-node@v6
         with:
