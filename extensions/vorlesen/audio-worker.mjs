@@ -54,7 +54,9 @@ try {
 		mic = capture({ ...format, sampleRate: 16_000, backlog: 500 });
 		for await (const pcm of mic) {
 			if (closed || !process.connected) break;
-			if (!muted && !process.send(Buffer.from(pcm))) {
+			// Pi can close the IPC pipe while a microphone write is in flight.
+			// Handle the write error here instead of emitting an uncaught error.
+			if (!muted && !process.send(Buffer.from(pcm), err => { if (err) stop(); })) {
 				stop("Microphone stream stalled. Restart the discussion.");
 				break;
 			}
