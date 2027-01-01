@@ -184,6 +184,17 @@ test("a missing saved device requires an explicit replacement, not a silent fall
   await result;
 });
 
+test("paging up in a short device picker always leaves a selectable row", async () => {
+  for (const [count, expected] of [[1, 0], [2, 0], [3, 0], [4, 2], [5, 4]]) {
+    const menu = new DiscussionMenu("Devices", () => {});
+    const choice = menu.pick("Devices", Array.from({ length: count }, (_, i) => "Mic " + i));
+    menu.move(-6);
+    assert(menu.index >= 0 && menu.index < count);
+    menu.confirm();
+    assert.equal(await choice, expected);
+  }
+});
+
 test("filtering voice choices preserves the original index and handles empty results", async () => {
   const menu = new DiscussionMenu("Voice", () => {});
   const items = Array.from({ length: 20 }, (_, i) => `Speaker ${i} · ${i === 17 ? "male · low" : "female · low"}`);

@@ -51,7 +51,8 @@ export class DiscussionMenu {
 
 	move(delta: number) {
 		if (!this.items.length) return;
-		this.index = (this.index + delta + this.items.length) % this.items.length;
+		const size = this.items.length;
+		this.index = ((this.index + delta) % size + size) % size;
 		this.redraw();
 	}
 
