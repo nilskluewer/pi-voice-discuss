@@ -1,3 +1,4 @@
+import type { Routing } from "./audio.ts";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -47,7 +48,27 @@ export const locations = ["eu", "us", "global"] as const;
 export type CloudLocation = (typeof locations)[number];
 export type Provider = "api" | "cloud";
 type LiveModel = (typeof apiLiveModels)[number];
+// Live language tables differ from read-aloud TTS and from each other.
+// https://ai.google.dev/gemini-api/docs/live-guide#supported-languages
+// https://docs.cloud.google.com/gemini/platform/models/live-api/configure-language-voice
+export const apiLanguages = "de-DE en-US en-GB de en en-AU en-IN en-NG en-SG af ak sq am ar hy as az eu be bn bs bg my ca ceb zh-Hans zh-Hant hr cs da nl et fo fil fi fr gl ka el gu ha he hi hu is id ga it ja kn kk km rw ko ku ky lo lv lt mk ms ml mt mi mr mn ne no nb or om ps fa pl pt-BR pt-PT pa qu ro rm ru sr sd si sk sl so st es sw sv tg ta te th tn tr tk uk ur uz vi cy fy wo yo zu".split(" ");
+export const cloudLanguages = "de-DE en-US en-IN ar-EG bn-BD nl-NL fr-FR hi-IN id-ID it-IT ja-JP ko-KR mr-IN pl-PL pt-BR ro-RO ru-RU es-US ta-IN te-IN th-TH tr-TR uk-UA vi-VN af sq am hy az eu be bg my ca ceb cmn hr cs da et fil fi gl ka el gu ht he hu is jv kn kok lo la lv lt lb mk mai mg ms ml mn ne nb nn or ps fa pa sr sd si sk sl sw sv ur".split(" ");
+export const liveRates = [1, 0.8, 0.9, 1.1, 1.2, 1.25, 1.5];
+export const silenceOptions = [300, 500, 750, 1000, 1500, 2000];
+export const paddingOptions = [20, 100, 200, 300, 500];
+export const speechStyles = ["Warm", "Calm", "Upbeat", "Matter-of-fact", "Expressive"] as const;
+export type LiveSpeech = {
+	language?: string;
+	transcriptionLanguage?: string;
+	style?: (typeof speechStyles)[number];
+	paddingMs?: number;
+	speed?: number;
+	silenceMs?: number;
+	startSensitivity?: "LOW" | "HIGH";
+	endSensitivity?: "LOW" | "HIGH";
+};
 type VoiceSettings = {
+	liveSpeech?: LiveSpeech;
 	model: (typeof models)[number];
 	voice: (typeof voices)[number];
 	liveVoices?: Partial<Record<LiveModel, string>>;
@@ -69,7 +90,7 @@ export function validVoiceId(value: unknown): value is string {
 	return typeof value === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
 }
 
-export type Settings = { version: 1; provider: Provider; speed: number; api?: ApiProfile; cloud?: CloudProfile };
+export type Settings = { version: 1; provider: Provider; speed: number; devices?: Routing; api?: ApiProfile; cloud?: CloudProfile };
 
 export function projectId(value: unknown): string {
 	if (typeof value !== "string" || !/^(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|\d{6,20})$/.test(value)) {
@@ -102,8 +123,28 @@ function option<const T extends readonly string[]>(value: unknown, values: T): T
 	return value as T[number];
 }
 
-function voiceSettings(profile: Record<string, unknown>): VoiceSettings {
+function voiceSettings(profile: Record<string, unknown>, languages: string[]): VoiceSettings {
 	const result: VoiceSettings = { model: option(profile.model, models), voice: option(profile.voice, voices) };
+	if (profile.liveSpeech !== undefined) {
+		const data = object(profile.liveSpeech);
+		const speech: LiveSpeech = {};
+		if (data.language !== undefined) speech.language = option(data.language, languages);
+		if (data.transcriptionLanguage !== undefined) speech.transcriptionLanguage = option(data.transcriptionLanguage, languages);
+		if (data.style !== undefined) speech.style = option(data.style, speechStyles);
+		for (const key of ["startSensitivity", "endSensitivity"] as const) {
+			if (data[key] !== undefined) speech[key] = option(data[key], ["LOW", "HIGH"]);
+		}
+		const ranges = { speed: liveRates, silenceMs: silenceOptions, paddingMs: paddingOptions };
+		for (const key of ["speed", "silenceMs", "paddingMs"] as const) {
+			const value = data[key];
+			if (value === undefined) continue;
+			if (typeof value !== "number" || !ranges[key].includes(value)) {
+				throw new Error("Unsupported Live speech setting.");
+			}
+			speech[key] = value;
+		}
+		result.liveSpeech = speech;
+	}
 	if (profile.liveVoices !== undefined) {
 		const saved = object(profile.liveVoices);
 		result.liveVoices = {};
@@ -126,9 +167,20 @@ export function parseSettings(value: unknown): Settings {
 	}
 	const provider = option(data.provider, ["api", "cloud"]);
 	const settings: Settings = { version: 1, provider, speed };
+	if (data.devices !== undefined) {
+		const devices = object(data.devices);
+		for (const kind of ["input", "output"] as const) {
+			if (devices[kind] === undefined) continue;
+			const { id, name } = object(devices[kind]);
+			if (typeof id !== "string" || !id || typeof name !== "string" || !name || /[\x00-\x1f]/.test(id + name)) {
+				throw new Error("Invalid audio device.");
+			}
+			(settings.devices ??= {})[kind] = { id, name };
+		}
+	}
 	if (data.api !== undefined) {
 		const api = object(data.api);
-		settings.api = { ...voiceSettings(api), auth: option(api.auth, ["shared", "env", "file"]) };
+		settings.api = { ...voiceSettings(api, apiLanguages), auth: option(api.auth, ["shared", "env", "file"]) };
 		if (api.liveModel !== undefined) settings.api.liveModel = option(api.liveModel, apiLiveModels);
 	}
 	if (data.cloud !== undefined) {
@@ -137,7 +189,7 @@ export function parseSettings(value: unknown): Settings {
 		const auth = object(cloud.auth);
 		const method = option(auth.method, ["adc", "impersonation", "service-account"]);
 		settings.cloud = {
-			...voiceSettings(cloud),
+			...voiceSettings(cloud, cloudLanguages),
 			project: projectId(cloud.project),
 			location: option(cloud.location, locations),
 			auth: method === "impersonation" ? { method, email: serviceAccountEmail(auth.email) }

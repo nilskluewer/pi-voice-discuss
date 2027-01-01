@@ -1,18 +1,34 @@
-import { fork } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { execFile, fork } from "node:child_process";
 import { basename } from "node:path";
 import { startMacAudio, type AudioHandlers, type NativeAudio } from "./audio-macos.ts";
 import { sanitizedEnv } from "./player.ts";
 
-export async function startNativeAudio(handlers: AudioHandlers, options: { headphones?: boolean } = {}): Promise<NativeAudio> {
-	if (process.platform === "darwin") return startMacAudio(handlers, options);
-	return startDeviceAudio(handlers);
+export interface AudioDevice { id: string; name: string; default?: boolean }
+export type Devices = Record<"input" | "output", AudioDevice[]>;
+export type Routing = Partial<Record<keyof Devices, AudioDevice>>;
+const node = /^node(?:\.exe)?$/i.test(basename(process.execPath)) ? process.execPath : "node";
+
+export async function listDevices(): Promise<Devices> {
+	const script = fileURLToPath(new URL("./audio-devices.mjs", import.meta.url));
+	const { stdout } = await promisify(execFile)(node, [script], {
+		env: sanitizedEnv(), windowsHide: true, timeout: 5000,
+	});
+	return JSON.parse(stdout);
+}
+
+export async function startNativeAudio(handlers: AudioHandlers, options: Routing & { headphones?: boolean } = {}): Promise<NativeAudio> {
+	if (process.platform === "darwin" && !options.input && !options.output) return startMacAudio(handlers, options);
+	return startDeviceAudio(handlers, fork, options);
 }
 
 // Keep native device initialization, blocking drivers and their failure modes out
 // of Pi. Only PCM and audio controls cross this pipe, never the chat or API key.
-export function startDeviceAudio(handlers: AudioHandlers, spawnWorker = fork): NativeAudio {
-	const child = spawnWorker(new URL("./audio-worker.mjs", import.meta.url), [], {
-		execPath: /^node(?:\.exe)?$/i.test(basename(process.execPath)) ? process.execPath : "node",
+export function startDeviceAudio(handlers: AudioHandlers, spawnWorker = fork, route: Routing = {}): NativeAudio {
+	const args = route.input || route.output ? [JSON.stringify({ input: route.input?.id, output: route.output?.id })] : [];
+	const child = spawnWorker(new URL("./audio-worker.mjs", import.meta.url), args, {
+		execPath: node,
 		execArgv: [],
 		env: sanitizedEnv(),
 		serialization: "advanced",
@@ -49,7 +65,7 @@ export function startDeviceAudio(handlers: AudioHandlers, spawnWorker = fork): N
 				// Do not connect or forward the local microphone check to Gemini.
 				if (!data.some(byte => byte !== 0)) return;
 				ready = true;
-				handlers.ready({ device: "System default", aec: false });
+				handlers.ready({ device: route.input?.name ?? "System default", aec: false });
 				return;
 			}
 			handlers.mic(data);

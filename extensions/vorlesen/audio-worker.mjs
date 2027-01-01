@@ -21,7 +21,7 @@ function play() {
 	writing = true;
 	output(pcm, err => {
 		writing = false;
-		if (err) stop("Audio playback failed. Check the default output device.");
+		if (err) stop("Audio playback failed. Check the selected output device.");
 		else setImmediate(play);
 	});
 }
@@ -48,10 +48,13 @@ try {
 	const backend = process.argv[2] === "--test-null" ? "null" : "miniaudio";
 	const format = { backend, channels: 1, bitDepth: 16, bufferSize: 40 };
 	if (!closed && process.connected) {
-		device = "default output";
-		output = playAudio({ ...format, sampleRate: 24_000 });
-		device = "default microphone";
-		mic = capture({ ...format, sampleRate: 16_000, backlog: 500 });
+		const route = backend === "null" ? {} : JSON.parse(process.argv[2] ?? "{}");
+		device = "audio output";
+		output = process.platform === "win32" && route.output
+			? (await import("./windows-output.mjs")).windowsOutput(route.output)
+			: playAudio({ ...format, sampleRate: 24_000, device: route.output });
+		device = "microphone";
+		mic = capture({ ...format, sampleRate: 16_000, backlog: 500, device: route.input });
 		for await (const pcm of mic) {
 			if (closed || !process.connected) break;
 			// Pi can close the IPC pipe while a microphone write is in flight.
@@ -61,9 +64,9 @@ try {
 				break;
 			}
 		}
-		if (!closed) stop("Microphone disconnected. Check the default input device.");
+		if (!closed) stop("Microphone disconnected. Check the selected input device.");
 	}
 } catch (error) {
-	const hint = device === "default microphone" ? "Check microphone access for desktop apps." : "Check the output device and reinstall with npm optional dependencies enabled.";
+	const hint = device === "microphone" ? "Check microphone access for desktop apps." : "Check the output device and reinstall with npm optional dependencies enabled.";
 	stop(`Cannot open ${device}. ${hint} ${error.message}`);
 }

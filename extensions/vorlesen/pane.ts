@@ -1,4 +1,5 @@
 import type { Setting } from "./menu.ts";
+import { chooseSpeech } from "./discussion-menu.ts";
 import { chooseLiveVoice } from "./voices.ts";
 import { checkDeveloperKey } from "./speech.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -110,6 +111,8 @@ function settingsRows(settings: Settings, enabled: boolean, check?: KeyCheck): S
 		{ group: live, id: "live", label: "Discussion model", state: liveModel(profile), description: cloud ? "Google Cloud uses Gemini 3.8 Live." : "Choose a Gemini Live model for /discuss." },
 		{ group: live, id: "liveVoice", label: "Discussion voice", state: liveVoice(profile), description: liveModel(profile) === cloudLiveModel
 			? "Choose from 30 standard voices. Saved per Live model." : "Choose a preset or browse voices by accent. Saved per Live model." },
+		{ group: live, id: "speech", label: "Speech controls", state: `${profile.liveSpeech?.language ?? "Auto"} · ${profile.liveSpeech?.speed ?? 1}×`,
+			description: "Reply language, speed, pauses, speech detection, transcription and tone." },
 		{ group: tts, id: "toggle", label: "Read replies aloud", state: enabled ? "On" : "Off", description: "Turn automatic reading on or off for this session." },
 		{ group: tts, id: "model", label: "Read-aloud model", state: profile.model, description: "Choose the text-to-speech model for Pi replies." },
 		{ group: tts, id: "voice", label: "Read-aloud voice", state: profile.voice, description: "Choose a voice for Pi replies, independent of discussions." },
@@ -186,6 +189,15 @@ export async function showSettings(ui: UI, actions: PaneActions, tui = false) {
 					const liveVoices = { ...profile.liveVoices, [liveModel(profile)]: value };
 					next = { ...settings, [settings.provider]: { ...profile, liveVoices } };
 				}
+			}
+			if (choice === "speech") {
+				const updated = await chooseSpeech({
+					async pick(title, items, index = 0, notice) {
+						const choice = await select(ui, notice ? `${title} · ${notice}` : title, items, items[index]);
+						return choice === undefined ? undefined : items.indexOf(choice);
+					},
+				}, profile, "settings");
+				if (updated) next = { ...settings, [settings.provider]: updated };
 			}
 			if (choice === "model") {
 				const model = await select(ui, "Gemini TTS model", models, profile.model);

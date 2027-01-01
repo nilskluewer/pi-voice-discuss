@@ -2,7 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { cloudLiveModel, liveModel, livePresets, liveVoice, validVoiceId, type LiveProfile } from "./settings.ts";
 import { readApiKey } from "./speech.ts";
 
-type UI = ExtensionContext["ui"];
+type UI = Pick<ExtensionContext["ui"], "select">;
 type Voice = { id: string; label: string };
 
 export async function loadVoiceLibrary(key: string, request = fetch) {
@@ -15,9 +15,9 @@ export async function loadVoiceLibrary(key: string, request = fetch) {
 		if (!response.ok) throw new Error(`Could not load Gemini voices (HTTP ${response.status}). The standard presets are available offline.`);
 		const page = await response.json();
 		for (const voice of page.voices ?? []) {
-			const { id, language_code, display_name, gender, pitch } = voice;
-			if (!validVoiceId(id) || typeof language_code !== "string" || !/^[a-z]{2,3}-(?:[A-Z]{2}|\d{3})$/.test(language_code)) continue;
-			const details = [display_name, gender, pitch && `${pitch} pitch`]
+			const { id, language_code, display_name, gender, pitch, accent, persona, context } = voice;
+			if (!validVoiceId(id) || typeof language_code !== "string" || !/^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|\d{3}))?$/.test(language_code)) continue;
+			const details = [display_name, gender, pitch && `${pitch} pitch`, accent, persona, context]
 				.filter(Boolean).join(" · ").replace(/[\x00-\x1f\x7f-\x9f]/g, " ").slice(0, 100);
 			const group = groups.get(language_code) ?? [];
 			group.push({ id, label: `${details} · ${id}` });

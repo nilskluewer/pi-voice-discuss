@@ -46,6 +46,29 @@ test("live setup uses the EU profile, keeps the reply in the system instruction,
   assert.equal("tools" in setup, false);
 });
 
+test("Live speech settings use real setup fields and keep local speed off the wire", () => {
+  for (const p of [profile, apiProfile]) {
+    const { setup } = liveSetup({ ...p, liveSpeech: {
+      speed: 1.25, language: "de-DE", silenceMs: 1000, startSensitivity: "HIGH", endSensitivity: "LOW",
+      transcriptionLanguage: "en-US", paddingMs: 100, style: "Calm",
+    } }, "Hi");
+    assert.equal(setup.generationConfig.speechConfig.languageCode, "de-DE");
+    assert.match(setup.systemInstruction.parts[0].text, /Respond in German/);
+    assert.match(setup.systemInstruction.parts[0].text, /Tone of voice: calm/);
+    assert.deepEqual(setup.inputAudioTranscription.languageCodes, ["en-US"]);
+    assert.deepEqual(setup.realtimeInputConfig.automaticActivityDetection, {
+      silenceDurationMs: 1000, prefixPaddingMs: 100, startOfSpeechSensitivity: "START_SENSITIVITY_HIGH", endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+    });
+    assert.doesNotMatch(JSON.stringify(setup), /speakingRate|1\.25|playbackSpeed/);
+    const defaults = liveSetup(p, "Hi").setup;
+    assert.equal(defaults.realtimeInputConfig, undefined);
+    assert.equal(defaults.generationConfig.speechConfig.languageCode, undefined);
+  }
+  for (const liveSpeech of [{ language: "invalid" }, { speed: 50 }, { silenceMs: -100 }, { endSensitivity: "bad" }]) {
+    assert.throws(() => parseSettings({ ...cloudSettings, cloud: { ...profile, liveSpeech } }));
+  }
+});
+
 test("Live voice selection is isolated by model, provider and read-aloud profile", () => {
   const raw = { version: 1, speed: 1, provider: "api", api: { ...apiProfile, liveVoices: {
     "gemini-live-1": "de-de-advisor-1", "gemini-4-live": "Puck", "gemini-3.8-live": "Achernar",
@@ -434,6 +457,7 @@ function extension({ settings, idle = true, branch } = {}) {
   }, {
     ensureSupportedPlatform() {},
     loadSettings: async () => settings,
+    saveSettings: async next => { state.saved = parseSettings(next); },
     synthesizeCloud: async () => { state.synthesized += 1; return Buffer.from("wav"); },
     playStream: async (chunks) => { for await (const _ of chunks); },
     runOverlayDiscussion: async (_ctx, options) => {
@@ -455,6 +479,27 @@ function extension({ settings, idle = true, branch } = {}) {
 }
 
 const cloudSettings = { version: 1, provider: "cloud", speed: 1, cloud: profile };
+
+test("overlay edits save voice and devices together, and System default removes saved routing", async () => {
+  const h = extension({ settings: cloudSettings });
+  await h.start();
+  const devices = { input: { id: "mic1", name: "USB microphone" } };
+  h.state.options.onDevices(devices);
+  h.state.options.onProfile({ ...profile, liveSpeech: { speed: 1.25, language: "de-DE" } });
+  h.state.finish();
+  await h.state.pending;
+  assert.deepEqual(h.state.saved.devices, devices);
+  assert.equal(h.state.saved.speed, 1);
+  assert.equal(h.state.saved.cloud.liveSpeech.speed, 1.25);
+  const next = extension({ settings: h.state.saved });
+  await next.start();
+  assert.deepEqual(next.state.options.devices, devices);
+  next.state.options.onDevices({});
+  next.state.finish();
+  await next.state.pending;
+  assert.equal(next.state.saved.devices, undefined);
+  assert.equal(next.state.saved.cloud.liveSpeech.language, "de-DE");
+});
 
 test("/discuss sends the verbatim transcript to the session and holds its original snapshot while Pi finishes", async () => {
   const h = extension({ settings: cloudSettings });

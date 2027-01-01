@@ -53,7 +53,9 @@
   "dependencies": {
     "@audio/mic": "2.0.0",
     "@audio/speaker": "2.5.1",
+    "@soundtouchjs/core": "2.1.1",
     "google-auth-library": "^11.4.1",
+    "koffi": "3.6.0",
     "ws": "^8.23.4"
   },
   "peerDependencies": {

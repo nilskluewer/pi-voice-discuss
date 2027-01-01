@@ -12,8 +12,8 @@ const maxHistoryTurn = 4_000;
 // Uncached USD per 1M tokens for Live 1, 4 Live and 3.8 Live (before free-tier allowances).
 const prices = { textIn: 0.75, audioIn: 3, textOut: 4.5, audioOut: 12 };
 
-const instructions = `You are a voice partner who discusses with a developer what their coding agent just did.
-Speak the language of the agent's reply unless the developer uses another one. Keep every turn short.
+const instructions = (language?: string, style?: string) => `You are a voice partner who discusses with a developer what their coding agent just did.
+${language ? `Respond in ${new Intl.DisplayNames("en", { type: "language" }).of(language)} (${language}).` : "Speak the language of the agent's reply unless the developer uses another one."} Keep every turn short.${style ? ` Tone of voice: ${style.toLowerCase()}.` : ""}
 
 - Never read the reply out. Open with a summary of at most two sentences of the latest <agent_reply>, then ask exactly one concrete question about the most important open decision, risk or untested part.
 - Ask one question at a time. Use <conversation_history> (when provided) and <agent_reply> to answer the developer's questions accurately; if neither contains the answer, say so.
@@ -198,16 +198,27 @@ export function wrapMaterial(material: DiscussionMaterial) {
 
 export function liveSetup(profile: LiveProfile, material: DiscussionMaterial) {
 	const prefix = "project" in profile ? `projects/${profile.project}/locations/${profile.location}/publishers/google/` : "";
+	const { language, transcriptionLanguage, style, silenceMs, paddingMs, startSensitivity, endSensitivity } = profile.liveSpeech ?? {};
+	const detection = {
+		...(silenceMs && { silenceDurationMs: silenceMs }),
+		...(paddingMs && { prefixPaddingMs: paddingMs }),
+		...(startSensitivity && { startOfSpeechSensitivity: `START_SENSITIVITY_${startSensitivity}` }),
+		...(endSensitivity && { endOfSpeechSensitivity: `END_SENSITIVITY_${endSensitivity}` }),
+	};
 	return {
 		setup: {
+			...(Object.keys(detection).length && { realtimeInputConfig: { automaticActivityDetection: detection } }),
 			model: `${prefix}models/${liveModel(profile)}`,
 			generationConfig: {
 				responseModalities: ["AUDIO"],
-				speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: liveVoice(profile) } } },
+				speechConfig: {
+					voiceConfig: { prebuiltVoiceConfig: { voiceName: liveVoice(profile) } },
+					...(language && { languageCode: language }),
+				},
 			},
 			// The session context lives here because the sliding window never drops system instructions.
-			systemInstruction: { parts: [{ text: `${instructions}\n\n${wrapMaterial(material)}` }] },
-			inputAudioTranscription: {},
+			systemInstruction: { parts: [{ text: `${instructions(language, style)}\n\n${wrapMaterial(material)}` }] },
+			inputAudioTranscription: transcriptionLanguage ? { languageCodes: [transcriptionLanguage] } : {},
 			outputAudioTranscription: {},
 			// Every turn bills the whole context again, so a bounded window caps per-turn cost.
 			contextWindowCompression: { triggerTokens: "16000", slidingWindow: { targetTokens: "9000" } },

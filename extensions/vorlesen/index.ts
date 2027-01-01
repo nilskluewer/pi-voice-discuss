@@ -68,7 +68,7 @@ function assistantMarkdown(message: { content: Array<{ type: string; text?: stri
 
 function readAloudProfile(settings: Settings) {
 	const profile = settings[settings.provider]!;
-	return JSON.stringify(profile, (key, value) => key === "liveModel" || key === "liveVoices" ? undefined : value);
+	return JSON.stringify(profile, (key, value) => key === "liveModel" || key === "liveVoices" || key === "liveSpeech" ? undefined : value);
 }
 
 function isIdle(ctx: ExtensionContext) {
@@ -369,7 +369,22 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 			cancelStream();
 			active?.abort();
 
-			const { seconds, usd, transcript, error } = await deps.runOverlayDiscussion(ctx, { profile, reply, signal: current.signal });
+			let saving = Promise.resolve();
+			const update = (patch: Partial<Settings>) => {
+				if (!settings || current.signal.aborted) return;
+				const next = { ...settings, ...patch };
+				settings = next;
+				saving = saving.then(() => deps.saveSettings(next)).catch(() => {
+					if (!current.signal.aborted) ctx.ui.notify("Could not save discussion settings. The change is temporary.", "warning");
+				});
+			};
+			const provider = settings.provider;
+			const { seconds, usd, transcript, error } = await deps.runOverlayDiscussion(ctx, {
+				profile, reply, signal: current.signal, devices: settings.devices,
+				onDevices: devices => update({ devices: devices.input || devices.output ? devices : undefined }),
+				onProfile: next => update({ [provider]: next }),
+			});
+			await saving;
 			if (current.signal.aborted) return;
 			const queued = !isIdle(ctx);
 			if (transcript) pi.sendUserMessage(`[Voice discussion]\n${transcript}`, queued ? { deliverAs: "followUp" } : undefined);

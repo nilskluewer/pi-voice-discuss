@@ -216,12 +216,34 @@ test("saveSettings and loadSettings round-trip atomically", async () => {
   const path = join(dir, "pi-read-aloud.json");
   try {
     assert.equal(await loadSettings(path), undefined);
-    const saved = { version: 1, provider: "api", speed: 1.5, api };
+    const saved = { version: 1, provider: "api", speed: 1.5,
+      api: { ...api, liveSpeech: { speed: 1.1, language: "de-DE", silenceMs: 750 } },
+      devices: { output: { id: "out1", name: "USB" } },
+    };
     await saveSettings(saved, path);
     assert.deepEqual(await loadSettings(path), saved);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("discussion speech controls work before connecting, independently of read-aloud", async () => {
+  let current = { version: 1, provider: "api", speed: 1.5, api };
+  const choices = ["Voice discussion · Speech controls: Auto · 1×", "Wait after speech: Default", "1000 ms",
+    "Voice discussion · Speech controls: Auto · 1×", "Playback speed: 1×", "1.25×", "Close"];
+  await showSettings({
+    select: async (_title, options) => {
+      const value = choices.shift();
+      assert(options.includes(value), `missing menu option: ${value}`);
+      return value;
+    },
+    notify: message => assert.fail(message),
+  }, {
+    load: () => current, enabled: () => false,
+    save: async next => { current = parseSettings(next); },
+  });
+  assert.equal(current.speed, 1.5);
+  assert.deepEqual(current.api.liveSpeech, { silenceMs: 1000, speed: 1.25 });
 });
 
 test("showSettings configures a provider, preserves the other on switch, and confirms preview", async () => {
