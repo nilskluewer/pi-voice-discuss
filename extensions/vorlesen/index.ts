@@ -1,6 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { StreamChunker, speechText, splitSpeechChunks } from "./chunker.ts";
-import { openUrl, startDiscussion, type Discussion } from "./discussion.ts";
 import { buildDiscussionContext } from "./live.ts";
 import { runOverlayDiscussion } from "./overlay.ts";
 import { providerLabel, showSettings } from "./pane.ts";
@@ -21,10 +20,7 @@ export interface VorlesenDeps {
 	saveSettings: typeof saveSettings;
 	ensureSupportedPlatform: typeof ensureSupportedPlatform;
 	playStream: typeof playStream;
-	startDiscussion: typeof startDiscussion;
-	openUrl: typeof openUrl;
 	runOverlayDiscussion: typeof runOverlayDiscussion;
-	supportsNativeOverlay: () => boolean;
 }
 
 const defaultDeps: VorlesenDeps = {
@@ -35,10 +31,7 @@ const defaultDeps: VorlesenDeps = {
 	saveSettings,
 	ensureSupportedPlatform,
 	playStream,
-	startDiscussion,
-	openUrl,
 	runOverlayDiscussion,
-	supportsNativeOverlay: () => process.platform === "darwin",
 };
 
 type ChunkResult = { ok: true; wav: Buffer } | { ok: false; error: unknown };
@@ -90,16 +83,10 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	let previousAnswerId: string | undefined;
 	let active: SpeechPipeline | undefined;
 	let streamSession: StreamSession | undefined;
-	let discussion: Discussion | undefined;
-	let openingDiscussion = false;
-	let overlayActive = false;
-
-	function discussing() {
-		return openingDiscussion || overlayActive || Boolean(discussion);
-	}
+	let discussion: AbortController | undefined;
 
 	function checkPlaybackAllowed() {
-		if (discussing()) throw new Error("End or discard the current discussion before starting read-aloud.");
+		if (discussion) throw new Error("End or discard the current discussion before starting read-aloud.");
 	}
 
 	function status(ctx: ExtensionContext) {
@@ -307,7 +294,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 				const save = async (next: Settings) => {
 					const profileChanged = !settings || settings.provider !== next.provider
 						|| JSON.stringify(settings[settings.provider]) !== JSON.stringify(next[next.provider]);
-					if (profileChanged && discussing()) {
+					if (profileChanged && discussion) {
 						throw new Error("End or discard the current discussion before changing the voice profile.");
 					}
 					const speechChanged = !settings || settings.provider !== next.provider
@@ -356,65 +343,43 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	pi.registerCommand("read-aloud", command);
 	pi.registerCommand("vorlesen", { ...command, description: "Vorlese-Einstellungen öffnen, oder /vorlesen toggle" });
 
-	async function startVoiceDiscussion(ctx: ExtensionContext, forceBrowser = false) {
-		if (overlayActive || openingDiscussion) return;
-		openingDiscussion = true;
+	async function startVoiceDiscussion(ctx: ExtensionContext) {
+		if (discussion) return;
+		if (!ctx.hasUI || typeof ctx.ui.custom !== "function" || (ctx.mode && ctx.mode !== "tui")) {
+			ctx.ui.notify("Voice discussions require the interactive Pi terminal.", "warning");
+			return;
+		}
+		const current = new AbortController();
+		discussion = current;
 		try {
 			if (!loaded) {
-				settings = await deps.loadSettings();
+				const saved = await deps.loadSettings();
+				if (current.signal.aborted) return;
+				settings = saved;
 				loaded = true;
 			}
 			if (!settings) {
-				openingDiscussion = false;
+				discussion = undefined;
 				return await command.handler("", ctx);
 			}
 			const profile = settings[settings.provider]!;
-			const material = buildDiscussionContext(ctx.sessionManager.getBranch());
-			if (!material) throw new Error("There is no reply to discuss yet. Wait for Pi to finish a reply.");
+			const reply = buildDiscussionContext(ctx.sessionManager.getBranch());
+			if (!reply) throw new Error("There is no reply to discuss yet. Wait for Pi to finish a reply.");
 			if (!isIdle(ctx)) ctx.ui.notify("Discussing the last completed reply. New Pi replies won’t be added to this discussion.", "info");
-			discussion?.close();
 			cancelStream();
 			active?.abort();
 
-			let queued = false;
-			const send = (transcript: string) => {
-				queued = !isIdle(ctx);
-				pi.sendUserMessage(`[Voice discussion]\n${transcript}`, queued ? { deliverAs: "followUp" } : undefined);
-			};
-			const report = (seconds: number, usd: number, sent: boolean, error?: string) => {
-				if (!seconds && !error && !sent) return;
-				const suffix = !sent ? "" : queued ? " Transcript queued as a follow-up." : " Transcript sent.";
-				ctx.ui.notify(`Discussion ended after ${seconds} s, about $${usd.toFixed(3)}.${suffix}${error ? ` ${error}` : ""}`, error ? "warning" : "info");
-			};
-
-			if (!forceBrowser && ctx.hasUI && typeof ctx.ui.custom === "function" && deps.supportsNativeOverlay()) {
-				overlayActive = true;
-				try {
-					const result = await deps.runOverlayDiscussion(ctx, { profile, reply: material });
-					if (result.transcript) send(result.transcript);
-					report(result.seconds, result.usd, Boolean(result.transcript), result.error);
-				} finally {
-					overlayActive = false;
-				}
-				return;
-			}
-
-			const current = await deps.startDiscussion({
-				profile,
-				reply: material,
-				send,
-				ended: ({ seconds, usd, sent, error }) => {
-					if (discussion === current) discussion = undefined;
-					report(seconds, usd, sent, error);
-				},
-			});
-			discussion = current;
-			deps.openUrl(current.url);
-			ctx.ui.notify(`Discussion page: ${current.url}`, "info");
+			const { seconds, usd, transcript, error } = await deps.runOverlayDiscussion(ctx, { profile, reply, signal: current.signal });
+			if (current.signal.aborted) return;
+			const queued = !isIdle(ctx);
+			if (transcript) pi.sendUserMessage(`[Voice discussion]\n${transcript}`, queued ? { deliverAs: "followUp" } : undefined);
+			if (!seconds && !error && !transcript) return;
+			const suffix = !transcript ? "" : queued ? " Transcript queued as a follow-up." : " Transcript sent.";
+			ctx.ui.notify(`Discussion ended after ${seconds} s, about $${usd.toFixed(3)}.${suffix}${error ? ` ${error}` : ""}`, error ? "warning" : "info");
 		} catch (error) {
-			ctx.ui.notify(error instanceof Error ? error.message : "The discussion could not start.", "warning");
+			if (!current.signal.aborted) ctx.ui.notify(error instanceof Error ? error.message : "The discussion could not start.", "warning");
 		} finally {
-			openingDiscussion = false;
+			if (discussion === current) discussion = undefined;
 		}
 	}
 
@@ -422,7 +387,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 		description: "Discuss the last reply by voice with Gemini Live",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			if (args.trim()) {
-				ctx.ui.notify("Use /discuss, /discuss-browser or /discuss-settings.", "warning");
+				ctx.ui.notify("Use /discuss or /discuss-settings.", "warning");
 				return;
 			}
 			return startVoiceDiscussion(ctx);
@@ -432,10 +397,6 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	pi.registerCommand("discuss-settings", {
 		description: "Choose a voice provider, discussion model, voice and read-aloud preferences",
 		handler: (_args, ctx) => command.handler("", ctx),
-	});
-	pi.registerCommand("discuss-browser", {
-		description: "Discuss the last reply by voice in a browser",
-		handler: (_args, ctx) => startVoiceDiscussion(ctx, true),
 	});
 	pi.registerCommand("besprechen", { ...discuss, description: "Letzte Antwort per Sprache besprechen und das Transkript an Pi senden" });
 	pi.registerShortcut?.("ctrl+shift+v", {
@@ -451,7 +412,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	});
 
 	pi.on("message_start", (event) => {
-		if (!enabled || !settings || discussing() || event.message.role !== "assistant") return;
+		if (!enabled || !settings || discussion || event.message.role !== "assistant") return;
 		cancelStream();
 		streamSession = {
 			chunker: new StreamChunker(),
@@ -507,7 +468,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 			session?.pipeline?.abort();
 			return;
 		}
-		if (discussing() || !enabled || !settings) return;
+		if (discussion || !enabled || !settings) return;
 		const entry = lastAssistant(ctx);
 		if (!entry || entry.type !== "message" || entry.id === previousAnswerId
 			|| entry.message.role !== "assistant" || entry.message.stopReason !== "stop") return;
@@ -519,7 +480,8 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
-		discussion?.close();
+		discussion?.abort();
+		discussion = undefined;
 		stop(ctx);
 		await active?.done;
 		settings = undefined;

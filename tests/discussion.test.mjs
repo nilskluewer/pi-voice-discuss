@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { WebSocket, WebSocketServer } from "ws";
+import { WebSocketServer } from "ws";
 import { encodeFrame, FrameDecoder, InFrame, OutFrame, parseReadyPayload, pcmRmsLevel } from "../extensions/vorlesen/audio-macos.ts";
-import { formatTranscript, startDiscussion } from "../extensions/vorlesen/discussion.ts";
+import { formatTranscript } from "../extensions/vorlesen/discussion.ts";
 import { parseSettings } from "../extensions/vorlesen/settings.ts";
 import { loadVoiceLibrary } from "../extensions/vorlesen/voices.ts";
 import vorlesen from "../extensions/vorlesen/index.ts";
@@ -235,171 +234,6 @@ test("formatTranscript formats verbatim turns as user/assistant lines", () => {
   );
 });
 
-function fakeLive() {
-  const state = { audio: [], closed: 0 };
-  return { state, connect: async (_profile, reply, handlers) => {
-    Object.assign(state, { reply, handlers });
-    handlers.ready();
-    return {
-      sendAudio: (pcm) => state.audio.push(pcm.toString()),
-      finishInput: async () => true,
-      close: () => { state.closed += 1; },
-    };
-  } };
-}
-
-test("the browser player and mic worklets produce real audio output and 16 kHz PCM", () => {
-  const html = readFileSync(new URL("../extensions/vorlesen/discussion.html", import.meta.url), "utf8");
-  const match = html.match(/const worklet = `([\s\S]*?)`;/);
-  assert(match, "worklet source should exist in discussion.html");
-  const processors = new Map();
-  class AudioWorkletProcessor {
-    constructor() { this.posted = []; this.port = { onmessage: null, postMessage: (data) => this.posted.push(data) }; }
-  }
-  const registerProcessor = (name, cls) => processors.set(name, cls);
-  new Function("AudioWorkletProcessor", "registerProcessor", "sampleRate", match[1])(AudioWorkletProcessor, registerProcessor, 48000);
-
-  // Player: feed a 24 kHz 440 Hz sine wave (3000 samples = 125 ms) as Int16 LE and verify smooth 48 kHz Float32 output.
-  const player = new (processors.get("player"))();
-  const pcm = new ArrayBuffer(3000 * 2);
-  const view = new DataView(pcm);
-  for (let i = 0; i < 3000; i++) view.setInt16(i * 2, Math.round(Math.sin(2 * Math.PI * 440 * i / 24000) * 20000), true);
-  player.port.onmessage({ data: pcm });
-
-  let peak = 0;
-  let nonZero = 0;
-  for (let block = 0; block < 40; block++) {
-    const out = new Float32Array(128);
-    player.process([], [[out]]);
-    for (const s of out) {
-      peak = Math.max(peak, Math.abs(s));
-      if (Math.abs(s) > 1e-4) nonZero++;
-    }
-  }
-  assert(peak > 0.5 && peak < 0.7, `expected sine amplitude ~0.61, got ${peak}`);
-  assert(nonZero > 4000, `expected continuous non-zero samples, got ${nonZero}`);
-
-  // Short utterance flushed via turnComplete must also play.
-  const shortPlayer = new (processors.get("player"))();
-  const shortPcm = new ArrayBuffer(400 * 2);
-  const shortView = new DataView(shortPcm);
-  for (let i = 0; i < 400; i++) shortView.setInt16(i * 2, 16384, true);
-  shortPlayer.port.onmessage({ data: shortPcm });
-  shortPlayer.port.onmessage({ data: "flush" });
-  const shortOut = new Float32Array(128);
-  shortPlayer.process([], [[shortOut]]);
-  assert(shortOut[127] > 0.4, `flushed short utterance should play immediately, got ${shortOut[127]}`);
-
-  // Mic: 48 kHz input downsampled 3:1 to 16 kHz Int16 chunks of 1600 samples.
-  const mic = new (processors.get("mic"))();
-  for (let block = 0; block < 40; block++) {
-    const input = new Float32Array(128).fill(0.5);
-    mic.process([[input]], []);
-  }
-  assert(mic.posted.length >= 1, "mic should emit 1600-sample 16 kHz buffers");
-  assert.equal(new Int16Array(mic.posted[0]).length, 1600);
-  mic.port.onmessage({ data: "finish" });
-  assert.equal(new Int16Array(mic.posted[1]).length, Math.floor(40 * 128 / 3) - 1600);
-  assert.equal(mic.posted[2], "finished");
-  assert.equal(mic.process([[new Float32Array(128)]], []), false);
-});
-
-test("the discussion page requires its key and origin and sends the reviewed transcript only after confirmation", async t => {
-  const { state, connect } = fakeLive();
-  const sent = [];
-  const summaries = [];
-  const discussion = await startDiscussion({ profile, reply: "Old", connect, send: (text) => sent.push(text), ended: (summary) => summaries.push(summary) });
-  const url = new URL(discussion.url);
-  assert.equal(url.hostname, "127.0.0.1");
-  assert.equal((await fetch(url.origin)).status, 404);
-  const page = await fetch(url);
-  assert.equal(page.status, 200);
-  assert.match(await page.text(), /Google Cloud \(gemini-3\.8-live\)/);
-  assert.match(page.headers.get("content-security-policy"), /default-src 'none'/);
-
-  const wsUrl = discussion.url.replace("http", "ws");
-  const refused = async (target, origin) => {
-    const socket = new WebSocket(target, { origin });
-    const [error] = await once(socket, "error");
-    assert(error);
-  };
-  await refused(wsUrl, "https://evil.example");
-  await refused(`ws://${url.host}/?key=wrong`, url.origin);
-  assert.equal(state.reply, undefined, "Gemini Live must not connect before an authorized start");
-
-  const browser = new WebSocket(wsUrl, { origin: url.origin });
-  const events = [];
-  browser.on("message", (data, isBinary) => events.push(isBinary ? data.toString() : JSON.parse(data)));
-  await once(browser, "open");
-  await refused(wsUrl, url.origin);
-  assert.equal(state.reply, "Old");
-  browser.send(Buffer.from("mic"));
-  await sleep(30);
-  assert.deepEqual(state.audio, ["mic"]);
-
-  state.handlers.audio(Buffer.from("voice"));
-  state.handlers.transcript("model", "Should we ");
-  state.handlers.transcript("model", "ship this?");
-  state.handlers.turnComplete();
-  state.handlers.transcript("user", " ");
-  state.handlers.transcript("user", "Yes, ");
-  state.handlers.transcript("user", "ship it now.");
-  state.handlers.cost(0.01);
-  state.handlers.cost(0.02);
-  await sleep(30);
-  assert.deepEqual(sent, [], "Transcript is sent only when the discussion ends");
-
-  browser.send("end");
-  await t.waitFor(() => assert(events.some(e => e.type === "review")));
-  assert.deepEqual(sent, []);
-  browser.send("confirm");
-  await once(browser, "close");
-  await sleep(30);
-  assert.deepEqual(sent, ["assistant: Should we ship this?\nuser: Yes, ship it now."]);
-  assert(events.includes("voice"));
-  assert.deepEqual(
-    events.filter((event) => event.type).map((event) => event.type),
-    ["ready", "transcript", "transcript", "turnComplete", "transcript", "transcript", "transcript", "cost", "cost", "review", "ended"],
-  );
-  assert.equal(events.find((event) => event.type === "ended").sent, true);
-  assert.equal(state.closed, 1);
-  assert.equal(summaries.length, 1);
-  assert.equal(summaries[0].sent, true);
-  assert.equal(summaries[0].usd.toFixed(2), "0.03");
-  await assert.rejects(fetch(url));
-});
-
-test("browser discloses the selected Developer API model before microphone access", async (t) => {
-  const discussion = await startDiscussion({ profile: apiProfile, reply: "Hi", send() {}, ended() {} });
-  t.after(() => discussion.close());
-  const html = await (await fetch(discussion.url)).text();
-  assert.match(html, /Gemini Developer API \(gemini-live-1\)/);
-  assert.doesNotMatch(html, /Google Cloud/);
-});
-
-test("only explicit end with user speech sends a browser transcript", async () => {
-  for (const mode of ["cancel", "silent", "programmatic", "disconnect", "upstream"]) {
-    const { state, connect } = fakeLive();
-    const sent = [];
-    const summaries = [];
-    const discussion = await startDiscussion({ profile, reply: "Hi", connect, send: (text) => sent.push(text), ended: (summary) => summaries.push(summary) });
-    const url = new URL(discussion.url);
-    const browser = new WebSocket(discussion.url.replace("http", "ws"), { origin: url.origin });
-    await once(browser, "open");
-    state.handlers.transcript("model", "What do you think?");
-    if (mode !== "silent") state.handlers.transcript("user", "Actually never mind.");
-    if (mode === "cancel") browser.send("cancel");
-    else if (mode === "silent") browser.send("end");
-    else if (mode === "disconnect") browser.close();
-    else if (mode === "upstream") state.handlers.closed("connection lost");
-    else discussion.close();
-    await once(browser, "close");
-    await sleep(30);
-    assert.deepEqual(sent, [], `mode=${mode} must not send`);
-    assert.equal(summaries[0].sent, false);
-  }
-});
-
 test("audio-macos binary framing handles split chunks, multi-frame chunks, ready payload and RMS level", () => {
   const f1 = encodeFrame(OutFrame.Ready, Buffer.from("1|MacBook Pro Microphone"));
   const f2 = encodeFrame(OutFrame.MicPcm, Buffer.from([0x00, 0x10, 0x00, 0xf0]));
@@ -476,6 +310,7 @@ test("native Pi TUI overlay streams audio, renders within width bounds, toggles 
   assert.equal(capturedOptions.overlay, true);
   assert.equal(capturedOptions.overlayOptions.anchor, "center");
   audioHandlers.ready({ aec: true, device: "MacBook Pro Microphone" });
+  await new Promise(resolve => setImmediate(resolve));
   liveHandlers.ready();
 
   // Audio flows both directions
@@ -537,14 +372,13 @@ test("native Pi TUI overlay streams audio, renders within width bounds, toggles 
   assert.equal(liveState.closed, 1);
 });
 
-test("/discuss uses the native Pi overlay on macOS and registers ctrl+shift+v shortcut", async () => {
+test("/discuss uses the native Pi overlay on all platforms and registers ctrl+shift+v shortcut", async () => {
   const shortcuts = new Map();
   const commands = new Map();
   const messages = [];
   const notices = [];
   let idle = true;
   let overlayCalls = 0;
-  let browserCalls = 0;
   const ctx = {
     hasUI: true,
     isIdle: () => idle,
@@ -559,23 +393,17 @@ test("/discuss uses the native Pi overlay on macOS and registers ctrl+shift+v sh
   }, {
     ensureSupportedPlatform() {},
     loadSettings: async () => ({ ...cloudSettings, provider: "api", api: apiProfile }),
-    supportsNativeOverlay: () => true,
     runOverlayDiscussion: async (_ctx, options) => {
       assert.equal(options.profile, apiProfile);
       overlayCalls += 1;
       return { transcript: "assistant: Good?\nuser: Yes.", seconds: 12, usd: 0.01 };
     },
-    startDiscussion: async () => {
-      browserCalls += 1;
-      return { url: "http://127.0.0.1:1/?key=k", close() {} };
-    },
-    openUrl() {},
   });
 
   assert(shortcuts.has("ctrl+shift+v"), "ctrl+shift+v shortcut should be registered");
   await shortcuts.get("ctrl+shift+v").handler(ctx);
   assert.equal(overlayCalls, 1);
-  assert.equal(browserCalls, 0);
+  assert(!commands.has("discuss-browser"));
   assert.deepEqual(messages, [["[Voice discussion]\nassistant: Good?\nuser: Yes.", undefined]]);
 
   idle = false;
@@ -583,20 +411,21 @@ test("/discuss uses the native Pi overlay on macOS and registers ctrl+shift+v sh
   assert.deepEqual(messages[1][1], { deliverAs: "followUp" });
   assert.match(notices.at(-1), /queued as a follow-up/);
 
-  await commands.get("discuss-browser").handler("", ctx);
-  assert.equal(browserCalls, 1);
+  await commands.get("discuss").handler("", ctx);
+  await commands.get("besprechen").handler("", ctx);
+  assert.equal(overlayCalls, 4);
 });
 
 function extension({ settings, idle = true, branch } = {}) {
   const commands = new Map();
   const handlers = new Map();
-  const state = { notices: [], messages: [], closed: 0, synthesized: 0, opened: [] };
+  const state = { notices: [], messages: [], synthesized: 0, opened: 0 };
   let entries = branch ?? [{ id: "a1", type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Built it." }] } }];
   const ctx = {
     hasUI: true,
     isIdle: () => idle,
     sessionManager: { getBranch: () => entries },
-    ui: { notify: (message) => state.notices.push(message), setStatus() {} },
+    ui: { notify: (message) => state.notices.push(message), setStatus() {}, custom() {} },
   };
   vorlesen({
     registerCommand: (name, command) => commands.set(name, command),
@@ -607,42 +436,71 @@ function extension({ settings, idle = true, branch } = {}) {
     loadSettings: async () => settings,
     synthesizeCloud: async () => { state.synthesized += 1; return Buffer.from("wav"); },
     playStream: async (chunks) => { for await (const _ of chunks); },
-    openUrl: (url) => state.opened.push(url),
-    startDiscussion: async (options) => {
+    runOverlayDiscussion: async (_ctx, options) => {
       state.options = options;
-      return { url: "http://127.0.0.1:1/?key=k", close: () => { state.closed += 1; } };
+      state.opened++;
+      return new Promise(resolve => {
+        state.finish = transcript => resolve({ transcript, seconds: 1, usd: 0 });
+        options.signal.addEventListener("abort", () => state.finish(), { once: true });
+      });
     },
   });
-  return { state, ctx, setBranch: (next) => { entries = next; }, run: (name, args = "") => commands.get(name).handler(args, ctx), emit: (name, event = {}) => handlers.get(name)(event, ctx) };
+  const run = (name, args = "") => commands.get(name).handler(args, ctx);
+  const start = async (name = "discuss") => {
+    state.pending = run(name);
+    await new Promise(resolve => setImmediate(resolve));
+    assert(state.options, "overlay opened");
+  };
+  return { state, ctx, start, setBranch: next => { entries = next; }, run, emit: (name, event = {}) => handlers.get(name)(event, ctx) };
 }
 
 const cloudSettings = { version: 1, provider: "cloud", speed: 1, cloud: profile };
 
 test("/discuss sends the verbatim transcript to the session and holds its original snapshot while Pi finishes", async () => {
   const h = extension({ settings: cloudSettings });
-  await h.run("besprechen");
+  await h.start("besprechen");
   assert.deepEqual(h.state.options.reply, { latest: "Built it.", turnCount: 1, chars: 9 });
-  assert.equal(h.state.opened.length, 1);
-  h.state.options.send("assistant: Anything to change?\nuser: Make it configurable.");
-  assert.deepEqual(h.state.messages, [["[Voice discussion]\nassistant: Anything to change?\nuser: Make it configurable.", undefined]]);
-
+  assert.equal(h.state.opened, 1);
   h.emit("agent_start");
   h.setBranch([{ id: "a2", type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Configurable now." }] } }]);
   h.emit("agent_settled", { aborted: false });
   assert.equal(h.state.options.reply.latest, "Built it.");
   assert.equal(h.state.synthesized, 0);
+  h.state.finish("assistant: Anything to change?\nuser: Make it configurable.");
+  await h.state.pending;
+  assert.deepEqual(h.state.messages, [["[Voice discussion]\nassistant: Anything to change?\nuser: Make it configurable.", undefined]]);
+});
+
+test("session shutdown cancels the sole pending overlay without sending", async () => {
+  const h = extension({ settings: cloudSettings });
+  await h.start();
+  await h.run("discuss");
+  assert.equal(h.state.opened, 1);
   await h.emit("session_shutdown");
-  assert.equal(h.state.closed, 1);
+  await h.state.pending;
+  assert(h.state.options.signal.aborted);
+  assert.deepEqual(h.state.messages, []);
+});
+
+test("a non-interactive session cannot start microphone capture", async () => {
+  for (const changes of [{ hasUI: false }, { mode: "rpc" }, { ui: { notify() {} } }]) {
+    const h = extension({ settings: cloudSettings });
+    Object.assign(h.ctx, changes);
+    await h.run("discuss");
+    assert.equal(h.state.opened, 0);
+  }
 });
 
 test("a profile switch cannot silently reroute a running discussion", async () => {
   const h = extension({ settings: { ...cloudSettings, api: apiProfile } });
-  await h.run("discuss");
+  await h.start();
   const choices = ["Provider & authentication · Switch provider: Google Cloud", "Gemini Developer API", "Close"];
   h.ctx.ui.select = async () => choices.shift();
   await h.run("discuss-settings");
   assert.match(h.state.notices.at(-1), /End or discard/);
   assert.equal(h.state.options.profile, profile);
+  h.state.finish();
+  await h.state.pending;
 });
 
 test("/discuss skips the in-progress turn and queues the transcript while Pi works", async () => {
@@ -653,18 +511,21 @@ test("/discuss skips the in-progress turn and queues the transcript while Pi wor
   ];
   assert.equal(buildDiscussionContext(branch.slice(1)), undefined);
   const h = extension({ settings: cloudSettings, idle: false, branch });
-  await h.run("discuss");
+  await h.start();
   assert.equal(h.state.options.reply.latest, "Completed reply.");
   assert.equal(h.state.options.reply.history, undefined);
-  h.state.options.send("user: Also test Windows.");
+  h.state.finish("user: Also test Windows.");
+  await h.state.pending;
   assert.deepEqual(h.state.messages[0][1], { deliverAs: "followUp" });
 });
 
 test("/discuss uses the active Developer API profile even when Cloud is configured", async () => {
   const api = extension({ settings: { ...cloudSettings, provider: "api", api: apiProfile } });
-  await api.run("discuss");
+  await api.start();
   assert.equal(api.state.options.profile, apiProfile);
-  assert.equal(api.state.opened.length, 1);
+  assert.equal(api.state.opened, 1);
+  api.state.finish();
+  await api.state.pending;
 });
 
 test("/discuss-settings and first run open setup without a Live session", async () => {
@@ -682,7 +543,7 @@ test("/discuss directs arguments to standalone commands without starting audio",
   const h = extension({ settings: cloudSettings });
   for (const arg of ["settings", "browser"]) {
     await h.run("discuss", arg);
-    assert(h.state.notices.at(-1).includes("/discuss-" + arg));
+    assert.equal(h.state.notices.at(-1), "Use /discuss or /discuss-settings.");
     assert.equal(h.state.options, undefined);
   }
 });
@@ -721,47 +582,6 @@ test("Live returns an unacknowledged result when the provider omits the final in
   h.live.close();
 });
 
-test("browser review includes late corrections, ignores premature confirmation and lets discard win", async t => {
-  for (const cancel of [false, true]) {
-    const drain = Promise.withResolvers();
-    const sent = [];
-    const { state, connect } = fakeLive();
-    const discussion = await startDiscussion({
-      profile, reply: "Old", send: value => sent.push(value), ended() {},
-      connect: async (...args) => ({
-        ...await connect(...args),
-        finishInput: () => { state.stopping = true; return drain.promise; },
-      }),
-    });
-    t.after(() => discussion.close());
-    const browser = new WebSocket(discussion.url.replace("http", "ws"), { origin: new URL(discussion.url).origin });
-    const events = [];
-    browser.on("message", raw => events.push(JSON.parse(raw)));
-    const closed = once(browser, "close");
-    await once(browser, "open");
-    state.handlers.transcript("user", "Yes.");
-    browser.send("end");
-    browser.send("confirm");
-    browser.send(Buffer.from("late audio"));
-    await t.waitFor(() => assert(state.stopping));
-    if (cancel) {
-      browser.send("cancel");
-      await closed;
-    }
-    state.handlers.transcript("user", " Actually no.");
-    drain.resolve(false);
-    if (!cancel) {
-      await t.waitFor(() => assert(events.some(e => e.type === "review" && e.complete === false)));
-      assert.deepEqual(sent, []);
-      browser.send("confirm");
-      await closed;
-    }
-    assert.deepEqual(sent, cancel ? [] : ["user: Yes. Actually no."]);
-    assert.deepEqual(state.audio, []);
-    assert.equal(state.closed, 1);
-  }
-});
-
 test("JSON credentials, plain and typed private keys, and raw tool arguments stay out of the Live setup", () => {
   const json = JSON.stringify({ password: 'demo with "quotes" and spaces', client_secret: "hidden-client" });
   const pem = "-----BEGIN PRIVATE KEY-----\nhidden-material\n-----END PRIVATE KEY-----";
@@ -784,7 +604,7 @@ test("JSON credentials, plain and typed private keys, and raw tool arguments sta
 
 test("manual read-aloud and previews stay silent until the active discussion ends", async () => {
   const h = extension({ settings: cloudSettings });
-  await h.run("discuss-browser");
+  await h.start();
   await h.run("vorlesen", "toggle");
   assert.match(h.state.notices.at(-1), /End or discard/);
   const replies = ["Read aloud · Preview voice", "Close"];
@@ -797,7 +617,8 @@ test("manual read-aloud and previews stay silent until the active discussion end
   await h.run("discuss-settings");
   assert.equal(replies.length, 0);
   assert.equal(h.state.synthesized, 0);
-  h.state.options.ended({ seconds: 0, usd: 0, sent: false });
+  h.state.finish();
+  await h.state.pending;
   await h.run("read-aloud", "toggle");
   assert.equal(h.state.synthesized, 1);
 });

@@ -89,7 +89,9 @@ interface PaneActions {
 	preview(settings: Settings): void;
 }
 
-function settingsRows(settings: Settings, enabled: boolean): Setting[] {
+type KeyCheck = Pick<Setting, "state" | "description">;
+
+function settingsRows(settings: Settings, enabled: boolean, check?: KeyCheck): Setting[] {
 	const profile = settings[settings.provider]!;
 	const cloud = settings.provider === "cloud";
 	const connection = "Provider & authentication";
@@ -104,7 +106,7 @@ function settingsRows(settings: Settings, enabled: boolean): Setting[] {
 		cloud
 			? { group: connection, id: "project", label: "Project & location", state: `${settings.cloud!.project} (${settings.cloud!.location})`,
 				description: "Choose the billing project and Google Cloud location." }
-			: { group: connection, id: "validate", label: "Check Gemini API key", description: "Check model access without sending audio" },
+			: { group: connection, id: "validate", label: "Check Gemini API key", description: "Check model catalog access without sending audio or chat.", ...check },
 		{ group: live, id: "live", label: "Discussion model", state: liveModel(profile), description: cloud ? "Google Cloud uses Gemini 3.8 Live." : "Choose a Gemini Live model for /discuss." },
 		{ group: live, id: "liveVoice", label: "Discussion voice", state: liveVoice(profile), description: liveModel(profile) === cloudLiveModel
 			? "Choose from 30 standard voices. Saved per Live model." : "Choose a preset or browse voices by accent. Saved per Live model." },
@@ -134,10 +136,11 @@ export async function showSettings(ui: UI, actions: PaneActions, tui = false) {
 		await actions.save(initial);
 	}
 	let focus: string | undefined;
+	let check: KeyCheck | undefined;
 	for (;;) {
 		const settings = actions.load()!;
 		const profile = settings[settings.provider]!;
-		const choice = await pickRow(ui, settingsRows(settings, actions.enabled()), tui, focus);
+		const choice = await pickRow(ui, settingsRows(settings, actions.enabled(), check), tui, focus);
 		if (!choice) return;
 		focus = choice;
 		try {
@@ -146,8 +149,18 @@ export async function showSettings(ui: UI, actions: PaneActions, tui = false) {
 				return;
 			}
 			if (choice === "validate" && settings.provider === "api") {
-				await checkDeveloperKey(settings.api!.auth);
-				ui.notify("Gemini model catalog is accessible. No audio or chat context was sent.", "info");
+				ui.setStatus?.("voice-key", "Checking Gemini API key…");
+				try {
+					await checkDeveloperKey(settings.api!.auth);
+					check = { state: "Catalog accessible", description: "No audio or chat sent. Live and TTS access may differ." };
+				} catch (error) {
+					const description = error instanceof Error ? error.message : "Could not check the Gemini API key.";
+					const status = description.match(/HTTP \d{3}/)?.[0];
+					check = { state: status ? `Failed (${status})` : "Check failed", description };
+					if (!tui) ui.notify(description, "warning");
+				} finally {
+					ui.setStatus?.("voice-key", undefined);
+				}
 				continue;
 			}
 			if (choice === "preview") {
@@ -206,7 +219,10 @@ export async function showSettings(ui: UI, actions: PaneActions, tui = false) {
 				const value = await chooseCloudProject(ui, settings.cloud);
 				if (value) next = { ...settings, cloud: { ...settings.cloud!, ...value } };
 			}
-			if (next) await actions.save(next);
+			if (next) {
+				await actions.save(next);
+				if (choice === "auth" || choice === "provider") check = undefined;
+			}
 		} catch (error) {
 			ui.notify(error instanceof Error ? error.message : "Could not update Pi Voice Discuss settings.", "warning");
 		}
